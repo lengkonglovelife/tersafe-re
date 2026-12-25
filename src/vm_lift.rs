@@ -31,8 +31,14 @@ pub struct VmHandlerIr {
 }
 
 pub fn lift_tprt_pfn_array(elf: &Elf64, tbl_va: u64) -> Vec<PfnSlotInfo> {
-    let mut out = Vec::with_capacity(49);
-    for i in 0..49 {
+    let slot_count = elf
+        .symbols
+        .iter()
+        .find(|s| s.name == "g_tprt_pfn_array" && s.size >= 8)
+        .map(|s| (s.size / 8) as usize)
+        .unwrap_or(49);
+    let mut out = Vec::with_capacity(slot_count);
+    for i in 0..slot_count {
         let fva = elf.read_ptr_resolved(tbl_va + (i as u64) * 8);
         let mut n_ins = 0usize;
         let mut n_ret = 0usize;
@@ -427,10 +433,10 @@ pub fn run_vm_lift(
             .map(|x| x.to_string_lossy().into_owned())
             .unwrap_or_else(|| tp.to_string());
         let h100 = extract_handler_steps(&elf, tprt_tbl);
-        let pfn49 = lift_tprt_pfn_array(&elf, tprt_pfn);
+        let pfn_slots = lift_tprt_pfn_array(&elf, tprt_pfn);
         let lifted_cnt = h100.iter().filter(|h| h.c_add.is_some()).count();
         let mut pfn_kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for s in &pfn49 {
+        for s in &pfn_slots {
             *pfn_kinds.entry(s.kind).or_insert(0) += 1;
         }
         println!(
@@ -442,8 +448,8 @@ pub fn run_vm_lift(
             .map(|(k, v)| format!("'{}': {}", k, v))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("[tprt g_tprt_pfn_array 49 slots] {{{}}}", pk_s);
-        summary_parts.push(format!("tprt={}/100+49", lifted_cnt));
+        println!("[tprt g_tprt_pfn_array {} slots] {{{}}}", pfn_slots.len(), pk_s);
+        summary_parts.push(format!("tprt={}/100+{}", lifted_cnt, pfn_slots.len()));
 
         md.push_str(&format!(
             "## 1. {} 100-Handler String Decryptor Table (`0x{:08x}`)\n",
@@ -467,10 +473,12 @@ pub fn run_vm_lift(
         }
 
         md.push_str(&format!(
-            "\n## 2. {} g_tprt_pfn_array (49 slots @ `0x{:08x}`)\n",
-            fname, tprt_pfn
+            "\n## 2. {} g_tprt_pfn_array ({} slots @ `0x{:08x}`)\n",
+            fname,
+            pfn_slots.len(),
+            tprt_pfn
         ));
-        for s in &pfn49 {
+        for s in &pfn_slots {
             md.push_str(&format!(
                 "  slot[{:02}] @ 0x{:08x}: {:18} insns={:2} calls={:?}\n",
                 s.index, s.va, s.kind, s.insns, s.calls

@@ -50,7 +50,7 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
         let mut chk_seed: Option<u32> = None;
 
         if let Some(off) = elf.va_to_offset(hva) {
-            let max_insns = 55usize.min((elf.data.len().saturating_sub(off)) / 4);
+            let max_insns = 60usize.min((elf.data.len().saturating_sub(off)) / 4);
             let mut mov_consts = [None::<u64>; 32];
             for i in 0..max_insns {
                 let insn = r_u32(&elf.data, off + i * 4);
@@ -60,11 +60,11 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                 // EOR (shifted reg, 32-bit/64-bit)
                 if (insn & 0x7F20_0000) == 0x4A00_0000 {
                     xor_seen = true;
-                    // EOR w12, w12, wRm (when c_xor is not a bitmask immediate)
+                    // EOR wR, wR, wRm (when c_xor is loaded into a register)
                     let rd = (insn & 0x1F) as usize;
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let rm = ((insn >> 16) & 0x1F) as usize;
-                    if rd == 12 && rn == 12 {
+                    if rd == rn && rd != rm && (rd == 12 || rd == 16 || rd == 17 || rd == 8) {
                         if let Some(v) = mov_consts[rm] {
                             c_xor = (v & 0xFF) as u8;
                         } else {
@@ -72,14 +72,14 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                         }
                     }
                 }
-                // EOR (immediate) 32-bit: Wd, Wn, #bitmask (e.g. eor w12, w12, #imm)
+                // EOR (immediate) 32-bit: Wd, Wn, #bitmask (e.g. eor w12/w16/w17, wR, #imm)
                 if (insn & 0xFF80_0000) == 0x5200_0000 {
                     let rd = (insn & 0x1F) as usize;
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let n = (insn >> 22) & 1;
                     let immr = (insn >> 16) & 0x3F;
                     let imms = (insn >> 10) & 0x3F;
-                    if rd == 12 && rn == 12 {
+                    if rd == rn && rd < 31 {
                         if let Some(v) = decode_bitmask_imm(0, n, immr, imms) {
                             c_xor = (v & 0xFF) as u8;
                         }
@@ -93,7 +93,9 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let sh = ((insn >> 22) & 1) * 12;
                     let imm = (((insn >> 10) & 0xFFF) << sh) as u32;
-                    if rd == 8 && rn == 12 && imm <= 255 {
+                    if ((rd == 8 && rn == 12) || (rd == rn && (1..=15).contains(&imm)))
+                        && (1..=255).contains(&imm)
+                    {
                         c_add = Some(imm as u8);
                         is_sub = is_sub_i;
                     }
@@ -116,7 +118,7 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                         let rn = ((insn >> 5) & 0x1F) as usize;
                         let sh = ((insn >> 22) & 1) * 12;
                         let imm = (((insn >> 10) & 0xFFF) << sh) as u32;
-                        if (rn == 12 || rn == 9) && (1..=255).contains(&imm) {
+                        if (rn == 12 || rn == 9 || rn == 16 || rn == 17) && (1..=255).contains(&imm) {
                             c_add = Some(imm as u8);
                             is_sub = is_sub_i;
                             break;

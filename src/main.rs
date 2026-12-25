@@ -2,6 +2,7 @@ mod arm64;
 mod binobf;
 mod cfg;
 mod deflat_patch;
+mod detect;
 mod devirt;
 mod elf;
 mod emu;
@@ -16,6 +17,7 @@ mod vm_lift;
 use binobf::{run_binobf_recover, run_binobf_scan};
 use cfg::deflatten_to_reports;
 use deflat_patch::run_deflat_patch;
+use detect::{run_detect_scan, DetectOptions};
 use devirt::{devirt_single_func, find_plt_targets, profile_func, scan_vm_and_cff};
 use elf::{bind_str, shannon_entropy, type_str, Elf64, Symbol};
 use emu::{run_emu_check, run_emu_cli};
@@ -158,6 +160,8 @@ fn print_usage() {
     eprintln!("  tersafe-re qimei-analyze <elf> [--pool <va>] [--jni-table <va>] [--funcs-out <md>] [--out <md>]");
     eprintln!("  tersafe-re binobf-scan <elf> [--out <md>]");
     eprintln!("  tersafe-re binobf-recover <elf> [--out <md>] [--ida <py>] [--patch-out <so>]");
+    eprintln!("  tersafe-re detect-scan <elf> [--out-md <md>] [--out-ida <py>] [--out-json <json>]");
+    eprintln!("                         [--tprt-disp <va>] [--tprt-pool <va>] [--tprt-table <va>] [--qimei-pool <va>]");
     eprintln!("  tersafe-re jpt-recover <elf> [--out <md>] [--ida <py>] [--patch-out <so>]");
     eprintln!("\nDynamic Unicorn FFI & Pipeline Commands:");
     eprintln!("  tersafe-re emu-check [--unicorn-lib <path>]");
@@ -743,6 +747,26 @@ fn main() {
             let out = opt_value(&args, "--out").expect("deflat-patch requires --out <patched.so>");
             let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();
             run_deflat_patch(&elf, &fname, &out);
+        }
+        "detect-scan" => {
+            let opts = DetectOptions {
+                tprt_disp: opt_value(&args, "--tprt-disp").map(|s| parse_va_arg(&s)),
+                tprt_pool: opt_value(&args, "--tprt-pool").map(|s| parse_va_arg(&s)),
+                tprt_table: opt_value(&args, "--tprt-table").map(|s| parse_va_arg(&s)),
+                qimei_pool: opt_value(&args, "--qimei-pool").map(|s| parse_va_arg(&s)),
+            };
+            let out_md = opt_value(&args, "--out-md");
+            let out_ida = opt_value(&args, "--out-ida");
+            let out_json = opt_value(&args, "--out-json");
+            let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();
+            run_detect_scan(
+                &elf,
+                &fname,
+                &opts,
+                out_md.as_deref(),
+                out_ida.as_deref(),
+                out_json.as_deref(),
+            );
         }
         _ => {
             eprintln!("Unknown command: {}", cmd);
