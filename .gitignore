@@ -1,0 +1,12 @@
+/target/
+*.exe
+*.so
+*.dll
+*.dylib
+*.apk
+*.dex
+*.i64
+*.idb
+*.log
+.DS_Store
+Thumbs.db

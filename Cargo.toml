@@ -1,0 +1,15 @@
+[package]
+name = "tersafe-re"
+version = "1.0.0"
+edition = "2021"
+description = "Pure-Rust zero-crate ARM64 ELF analyzer, devirtualizer, deobfuscator, Unicorn FFI emulator & auto-recovery pipeline"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/lengkonglovelife/tersafe-re"
+keywords = ["arm64", "elf", "reverse-engineering", "devirtualization", "unicorn"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
