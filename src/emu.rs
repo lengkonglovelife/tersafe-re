@@ -1,0 +1,1522 @@
+//! Pure-Rust Unicorn ARM64 ELF emulator (lightweight & deep VFS/JNI/SVC/mmap modes).
+//! Zero external crate dependencies — binds directly to `unicorn_ffi::UnicornApi`.
+
+use crate::arm64::RET;
+use crate::elf::{r_u64, Elf64};
+use crate::unicorn_ffi::{
+    UcHandle, UnicornApi, UC_ARM64_REG_CPACR_EL1, UC_ARM64_REG_LR, UC_ARM64_REG_PC,
+    UC_ARM64_REG_SP, UC_ARM64_REG_TPIDR_EL0, UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2,
+    UC_ARM64_REG_X3, UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X8, UC_PROT_ALL,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::path::Path;
+
+pub const BASE: u64 = 0x4000_0000;
+const STACK_BASE: u64 = 0x5000_0000;
+const STACK_SIZE: usize = 0x0040_0000;
+const HEAP_BASE: u64 = 0x5800_0000;
+const HEAP_SIZE: usize = 0x0600_0000;
+const MMAP_BASE: u64 = 0x5F00_0000;
+const TLS_BASE: u64 = 0x6000_0000;
+const JNI_BASE: u64 = 0x6100_0000;
+const STUB_BASE: u64 = 0x7000_0000;
+const STOP_ADDR: u64 = 0x7FFF_0000;
+const PAGE: u64 = 0x1000;
+
+#[inline]
+fn align_down(x: u64) -> u64 {
+    x & !(PAGE - 1)
+}
+
+#[inline]
+fn align_up(x: u64) -> u64 {
+    (x + PAGE - 1) & !(PAGE - 1)
+}
+
+fn syscall_name(nr: u64) -> &'static str {
+    match nr {
+        48 => "faccessat",
+        56 => "openat",
+        57 => "close",
+        62 => "lseek",
+        63 => "read",
+        64 => "write",
+        78 => "readlinkat",
+        79 => "newfstatat",
+        80 => "fstat",
+        93 => "exit",
+        94 => "exit_group",
+        101 => "nanosleep",
+        113 => "clock_gettime",
+        129 => "kill",
+        160 => "uname",
+        167 => "prctl",
+        169 => "gettimeofday",
+        172 => "getpid",
+        173 => "getppid",
+        174 => "getuid",
+        178 => "gettid",
+        215 => "munmap",
+        222 => "mmap",
+        226 => "mprotect",
+        232 => "mincore",
+        _ => "sys_unknown",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMethodEntry {
+    pub name: String,
+    pub sig: String,
+    pub fn_va: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredTable {
+    pub class_name: String,
+    pub table_va: u64,
+    pub entries: Vec<NativeMethodEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmuIntrospection {
+    pub onload_ret: Option<u64>,
+    pub registered_natives: Vec<RegisteredTable>,
+    pub mmap_regions: Vec<(u64, u64)>,
+    pub threads_spawned: Vec<(String, u64, u64)>,
+    pub syscalls: Vec<(String, u64, u64, &'static str, String)>,
+    pub vfs_log: Vec<(String, &'static str, String, u64)>,
+    #[allow(dead_code)]
+    pub jni_log: Vec<(String, String)>,
+    pub props_queried: Vec<(String, String, String)>,
+    pub dlopen_log: Vec<(String, String, u64)>,
+    pub dlsym_log: Vec<(String, u64, String)>,
+    pub android_logs: Vec<(String, String, String)>,
+    pub unhandled_imports: BTreeSet<String>,
+    pub init_errors: usize,
+    pub onload_err: Option<String>,
+    pub watch_hits: Vec<(u64, u64, i32, i64)>,
+}
+
+struct EmuState<'a> {
+    api: &'a UnicornApi,
+    uc: UcHandle,
+    deep: bool,
+    verbose_jni: bool,
+    pkg_name: String,
+    phase: String,
+    heap_ptr: u64,
+    mmap_ptr: u64,
+    alloc_sizes: BTreeMap<u64, usize>,
+    stubs: BTreeMap<u64, String>,
+    sym_addrs: BTreeMap<String, u64>,
+    init_array: Vec<(u64, u64)>,
+    javavm_ptr: u64,
+    jnienv_ptr: u64,
+    jni_handlers: BTreeMap<u64, (bool, u64)>, // (is_javavm, offset)
+    jni_classes: BTreeMap<u64, String>,
+    jni_objs: BTreeMap<u64, (String, ObjData)>,
+    jni_mids: BTreeMap<u64, (String, String, String)>,
+    jni_fids: BTreeMap<u64, (String, String, String)>,
+    next_jobj: u64,
+    next_mid: u64,
+    next_fid: u64,
+    once_done: BTreeSet<u64>,
+    guard_done: BTreeSet<u64>,
+    tls_keys: BTreeMap<u64, u64>,
+    next_tls_key: u64,
+    errno_ptr: u64,
+    once_tramp: u64,
+    vfs_files: BTreeMap<String, Vec<u8>>,
+    open_fds: BTreeMap<u64, (String, Vec<u8>, usize)>,
+    next_fd: u64,
+    registered_natives: Vec<RegisteredTable>,
+    mmap_regions: Vec<(u64, u64)>,
+    threads_spawned: Vec<(String, u64, u64)>,
+    syscalls: Vec<(String, u64, u64, &'static str, String)>,
+    vfs_log: Vec<(String, &'static str, String, u64)>,
+    jni_log: Vec<(String, String)>,
+    props_queried: Vec<(String, String, String)>,
+    dlopen_log: Vec<(String, String, u64)>,
+    dlsym_log: Vec<(String, u64, String)>,
+    android_logs: Vec<(String, String, String)>,
+    unhandled_imports: BTreeSet<String>,
+    watch_hits: Vec<(u64, u64, i32, i64)>,
+}
+
+#[derive(Clone)]
+enum ObjData {
+    Str(String),
+    Map(BTreeMap<String, ObjField>),
+    Empty,
+}
+
+#[derive(Clone)]
+enum ObjField {
+    Int(u64),
+    Str(String),
+}
+
+impl<'a> EmuState<'a> {
+    fn alloc(&mut self, sz: usize) -> u64 {
+        let aligned = (sz.max(16) + 15) & !15;
+        let p = self.heap_ptr;
+        self.heap_ptr = self.heap_ptr.saturating_add(aligned as u64);
+        self.alloc_sizes.insert(p, aligned);
+        p
+    }
+
+    fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
+        if addr == 0 || len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len];
+        if self.api.mem_read(self.uc, addr, &mut buf).is_ok() {
+            buf
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn read_u64_mem(&self, addr: u64) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        if self.api.mem_read(self.uc, addr, &mut buf).is_ok() {
+            Some(u64::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
+
+    fn read_cstr(&self, addr: u64, max_len: usize) -> Option<String> {
+        if addr == 0 {
+            return None;
+        }
+        let raw = self.read_bytes(addr, max_len.min(65536));
+        if raw.is_empty() {
+            return None;
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+    }
+
+    fn write_cstr(&self, addr: u64, s: &str) {
+        if addr == 0 {
+            return;
+        }
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        let _ = self.api.mem_write(self.uc, addr, &b);
+    }
+
+    fn make_jobj(&mut self, cls: &str, data: ObjData) -> u64 {
+        let tok = self.next_jobj;
+        self.next_jobj += 0x10;
+        self.jni_objs.insert(tok, (cls.to_string(), data));
+        tok
+    }
+
+    fn make_jstring(&mut self, s: &str) -> u64 {
+        self.make_jobj("java/lang/String", ObjData::Str(s.to_string()))
+    }
+
+    fn init_vfs(&mut self, assets_dir: Option<&str>) {
+        let pkg = self.pkg_name.clone();
+        let short_pkg = pkg.rsplit('.').next().unwrap_or(&pkg).to_string();
+        self.vfs_files
+            .insert("/proc/self/cmdline".into(), format!("{}\0", pkg).into_bytes());
+        self.vfs_files
+            .insert("/proc/12345/cmdline".into(), format!("{}\0", pkg).into_bytes());
+        self.vfs_files.insert(
+            "/proc/self/status".into(),
+            format!(
+                "Name:\t{}\nState:\tR (running)\nTgid:\t12345\nPid:\t12345\nPPid:\t1000\nTracerPid:\t0\nUid:\t10234\t10234\t10234\t10234\nGid:\t10234\t10234\t10234\t10234\n",
+                short_pkg
+            )
+            .into_bytes(),
+        );
+        self.vfs_files.insert(
+            "/proc/self/maps".into(),
+            format!(
+                "40000000-4051b000 r-xp 00000000 fd:01 1001 /data/app/{}/lib/arm64/libtersafe.so\n4051b000-40570000 rw-p 0051b000 fd:01 1001 /data/app/{}/lib/arm64/libtersafe.so\n70000000-70100000 r-xp 00000000 fd:01 2001 /system/lib64/libc.so\n75000000-75200000 r--p 00000000 fd:01 3001 /data/app/{}/base.apk\n",
+                pkg, pkg, pkg
+            )
+            .into_bytes(),
+        );
+        self.vfs_files.insert(
+            "/proc/cpuinfo".into(),
+            b"processor\t: 0\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\nCPU implementer\t: 0x41\nCPU architecture: 8\nHardware\t: Qualcomm Technologies, Inc SM8550\n".to_vec(),
+        );
+        self.vfs_files.insert(
+            "/proc/sys/kernel/random/boot_id".into(),
+            b"11223344-5566-7788-99aa-bbccddeeff00\n".to_vec(),
+        );
+
+        let dir_opt = assets_dir
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("TERSAFE_ASSETS_DIR").ok());
+        if let Some(dir) = dir_opt {
+            let p = Path::new(&dir);
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        if !ep.is_file() {
+                            continue;
+                        }
+                        let fn_str = ent.file_name().to_string_lossy().into_owned();
+                        if fn_str.starts_with("__tp")
+                            || matches!(fn_str.as_str(), "tpginf.dat" | "verifier" | "captcha_encrpted")
+                        {
+                            if let Ok(data) = std::fs::read(&ep) {
+                                self.vfs_files.insert(
+                                    format!("/data/data/{}/files/{}", pkg, fn_str),
+                                    data.clone(),
+                                );
+                                self.vfs_files.insert(format!("assets/{}", fn_str), data);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn vfs_open(&mut self, path: &str, flags: u64) -> i64 {
+        self.vfs_log.push((self.phase.clone(), "open", path.to_string(), flags));
+        if let Some(data) = self.vfs_files.get(path) {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.open_fds.insert(fd, (path.to_string(), data.clone(), 0));
+            return fd as i64;
+        }
+        let prefix = format!("/data/data/{}", self.pkg_name);
+        if (flags & 0x40) != 0 && path.starts_with(&prefix) {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.vfs_files.insert(path.to_string(), Vec::new());
+            self.open_fds.insert(fd, (path.to_string(), Vec::new(), 0));
+            return fd as i64;
+        }
+        -1
+    }
+
+    fn dispatch_java_call(&mut self, mid: u64, is_static: bool, obj_tok: u64) -> u64 {
+        let (cls_nm, m_nm, sig) = self
+            .jni_mids
+            .get(&mid)
+            .cloned()
+            .unwrap_or_else(|| ("?".into(), "?".into(), "?".into()));
+        let tag = if is_static { "CallStatic" } else { "Call" };
+        self.jni_log
+            .push((self.phase.clone(), format!("{}({}.{}{})", tag, cls_nm, m_nm, sig)));
+
+        match m_nm.as_str() {
+            "currentActivityThread" => self.make_jobj("android/app/ActivityThread", ObjData::Empty),
+            "getApplication" => self.make_jobj("android/app/Application", ObjData::Empty),
+            "getPackageName" => self.make_jstring(&self.pkg_name.clone()),
+            "getPackageManager" => self.make_jobj("android/content/pm/PackageManager", ObjData::Empty),
+            "getApplicationInfo" => {
+                let mut m = BTreeMap::new();
+                m.insert("sourceDir".into(), ObjField::Str(format!("/data/app/{}/base.apk", self.pkg_name)));
+                m.insert("dataDir".into(), ObjField::Str(format!("/data/data/{}", self.pkg_name)));
+                m.insert("nativeLibraryDir".into(), ObjField::Str(format!("/data/app/{}/lib/arm64", self.pkg_name)));
+                m.insert("uid".into(), ObjField::Int(10234));
+                m.insert("flags".into(), ObjField::Int(0));
+                self.make_jobj("android/content/pm/ApplicationInfo", ObjData::Map(m))
+            }
+            "getPackageInfo" => {
+                let mut m = BTreeMap::new();
+                m.insert("versionName".into(), ObjField::Str("1.0.0".into()));
+                m.insert("versionCode".into(), ObjField::Int(10000));
+                self.make_jobj("android/content/pm/PackageInfo", ObjData::Map(m))
+            }
+            "getFilesDir" | "getCacheDir" | "getExternalFilesDir" => {
+                let sub = if m_nm.contains("Cache") { "cache" } else { "files" };
+                let path = format!("/data/data/{}/{}", self.pkg_name, sub);
+                self.make_jobj("java/io/File", ObjData::Str(path))
+            }
+            "getAbsolutePath" | "getPath" => {
+                let path = match self.jni_objs.get(&obj_tok) {
+                    Some((_, ObjData::Str(s))) => s.clone(),
+                    _ => format!("/data/data/{}/files", self.pkg_name),
+                };
+                self.make_jstring(&path)
+            }
+            "getAssets" => self.make_jobj("android/content/res/AssetManager", ObjData::Empty),
+            _ if sig.ends_with("Ljava/lang/String;") => {
+                let pkg = self.pkg_name.clone();
+                self.make_jstring(&pkg)
+            }
+            _ if sig.ends_with('I') || sig.ends_with('Z') || sig.ends_with('J') => 1,
+            _ => self.make_jobj("java/lang/Object", ObjData::Empty),
+        }
+    }
+
+    fn load_elf(&mut self, elf: &Elf64) -> Result<(), String> {
+        let segs = elf.program_loads();
+        if segs.is_empty() {
+            return Err("ELF has no PT_LOAD segments".to_string());
+        }
+        let mut min_v = u64::MAX;
+        let mut max_v = 0u64;
+        for s in &segs {
+            min_v = min_v.min(s.p_vaddr);
+            max_v = max_v.max(s.p_vaddr.saturating_add(s.p_memsz));
+        }
+        let map_start = align_down(BASE + min_v);
+        let map_end = align_up(BASE + max_v);
+        self.api
+            .mem_map(self.uc, map_start, (map_end - map_start) as usize, UC_PROT_ALL)?;
+
+        for s in &segs {
+            let off = s.p_offset as usize;
+            let fsz = s.p_filesz as usize;
+            if fsz > 0 && off + fsz <= elf.data.len() {
+                self.api
+                    .mem_write(self.uc, BASE + s.p_vaddr, &elf.data[off..off + fsz])?;
+            }
+        }
+
+        // Load .dynsym entries
+        let dynsyms = elf.dynsym_entries();
+        for sym in &dynsyms {
+            if sym.shndx != 0 && sym.value != 0 && !sym.name.is_empty() {
+                self.sym_addrs.insert(sym.name.clone(), BASE + sym.value);
+            }
+        }
+
+        let mut stub_idx = 0u64;
+        let mut get_stub = |state: &mut Self, name: &str| -> u64 {
+            if let Some(&addr) = state.sym_addrs.get(name) {
+                return addr;
+            }
+            let addr = STUB_BASE + stub_idx * 8;
+            stub_idx += 1;
+            let _ = state.api.mem_write(state.uc, addr, &RET.to_le_bytes());
+            state.stubs.insert(addr, name.to_string());
+            state.sym_addrs.insert(name.to_string(), addr);
+            addr
+        };
+
+        // Apply relocations (.rela.dyn / .rela.plt)
+        for rel in elf.all_relocs() {
+            let roff = BASE + rel.r_offset;
+            match rel.r_type {
+                1027 => {
+                    // R_AARCH64_RELATIVE
+                    let val = BASE.wrapping_add(rel.r_addend);
+                    let _ = self.api.mem_write(self.uc, roff, &val.to_le_bytes());
+                }
+                1025 | 1026 | 257 => {
+                    // GLOB_DAT, JUMP_SLOT, ABS64
+                    if let Some(sym) = dynsyms.get(rel.r_sym as usize) {
+                        let base_val = if sym.shndx != 0 && sym.value != 0 {
+                            BASE + sym.value
+                        } else {
+                            get_stub(self, &sym.name)
+                        };
+                        let val = base_val.wrapping_add(rel.r_addend);
+                        let _ = self.api.mem_write(self.uc, roff, &val.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Collect .init_array from mapped guest memory (so relocations are already applied)
+        if let Some(ia) = elf.section(".init_array") {
+            let cnt = (ia.sh_size / 8) as usize;
+            for i in 0..cnt {
+                let slot_va = ia.sh_addr + (i as u64) * 8;
+                if let Some(tgt) = self.read_u64_mem(BASE + slot_va) {
+                    if tgt != 0 {
+                        self.init_array.push((slot_va, tgt));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn setup_jni(&mut self) {
+        self.javavm_ptr = JNI_BASE;
+        let javavm_vt = JNI_BASE + 0x100;
+        self.jnienv_ptr = JNI_BASE + 0x200;
+        let jnienv_vt = JNI_BASE + 0x1000;
+        let _ = self.api.mem_write(self.uc, self.javavm_ptr, &javavm_vt.to_le_bytes());
+        let _ = self.api.mem_write(self.uc, self.jnienv_ptr, &jnienv_vt.to_le_bytes());
+
+        for i in 0..16u64 {
+            let fn_addr = JNI_BASE + 0x4000 + i * 8;
+            let _ = self.api.mem_write(self.uc, fn_addr, &RET.to_le_bytes());
+            let _ = self.api.mem_write(self.uc, javavm_vt + i * 8, &fn_addr.to_le_bytes());
+            self.jni_handlers.insert(fn_addr, (true, i * 8));
+        }
+
+        for i in 0..256u64 {
+            let fn_addr = JNI_BASE + 0x5000 + i * 8;
+            let _ = self.api.mem_write(self.uc, fn_addr, &RET.to_le_bytes());
+            let _ = self.api.mem_write(self.uc, jnienv_vt + i * 8, &fn_addr.to_le_bytes());
+            self.jni_handlers.insert(fn_addr, (false, i * 8));
+        }
+    }
+
+    fn javavm_vt_field(&self) -> u64 {
+        JNI_BASE + 0x100
+    }
+
+    fn handle_jni(&mut self, address: u64) {
+        let Some(&(is_vm, off)) = self.jni_handlers.get(&address) else {
+            return;
+        };
+        let x1 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X1);
+        let x2 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X2);
+        let x3 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X3);
+
+        if is_vm {
+            if off == 32 || off == 48 {
+                // AttachCurrentThread / GetEnv
+                let _ = self.api.mem_write(self.uc, x1, &self.jnienv_ptr.to_le_bytes());
+            }
+            self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            return;
+        }
+
+        match off {
+            48 => {
+                // FindClass
+                let cname = self.read_cstr(x1, 512).unwrap_or_default();
+                let tok = self.next_jobj;
+                self.next_jobj += 0x10;
+                self.jni_classes.insert(tok, cname.clone());
+                if self.verbose_jni {
+                    println!("  [JNI FindClass] \"{}\" -> 0x{:x}", cname, tok);
+                }
+                self.jni_log.push((self.phase.clone(), format!("FindClass(\"{}\")", cname)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tok);
+            }
+            248 => {
+                // GetObjectClass
+                let cls = self
+                    .jni_objs
+                    .get(&x1)
+                    .map(|(c, _)| c.clone())
+                    .unwrap_or_else(|| "java/lang/Object".into());
+                let tok = self.next_jobj;
+                self.next_jobj += 0x10;
+                self.jni_classes.insert(tok, cls.clone());
+                self.jni_log
+                    .push((self.phase.clone(), format!("GetObjectClass(0x{:x}) -> \"{}\"", x1, cls)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tok);
+            }
+            264 | 904 => {
+                // GetMethodID / GetStaticMethodID
+                let cls_nm = self
+                    .jni_classes
+                    .get(&x1)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cls@0x{:x}", x1));
+                let mn = self.read_cstr(x2, 256).unwrap_or_default();
+                let sg = self.read_cstr(x3, 512).unwrap_or_default();
+                let mid = self.next_mid;
+                self.next_mid += 8;
+                self.jni_mids.insert(mid, (cls_nm.clone(), mn.clone(), sg.clone()));
+                let tag = if off == 904 { "GetStaticMethodID" } else { "GetMethodID" };
+                self.jni_log
+                    .push((self.phase.clone(), format!("{}({}.{}{})", tag, cls_nm, mn, sg)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, mid);
+            }
+            752 | 1152 => {
+                // GetFieldID / GetStaticFieldID
+                let cls_nm = self
+                    .jni_classes
+                    .get(&x1)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cls@0x{:x}", x1));
+                let fnm = self.read_cstr(x2, 256).unwrap_or_default();
+                let sg = self.read_cstr(x3, 512).unwrap_or_default();
+                let fid = self.next_fid;
+                self.next_fid += 8;
+                self.jni_fids.insert(fid, (cls_nm.clone(), fnm.clone(), sg.clone()));
+                self.jni_log
+                    .push((self.phase.clone(), format!("GetFieldID({}.{}:{})", cls_nm, fnm, sg)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, fid);
+            }
+            912 | 920 | 928 => {
+                let r = self.dispatch_java_call(x2, true, x1);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            272 | 280 | 288 => {
+                let r = self.dispatch_java_call(x2, false, x1);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            392 | 400 | 408 | 1032 | 1040 | 1048 | 296 | 304 | 312 | 936 | 944 | 952 => {
+                let _ = self.dispatch_java_call(x2, off >= 900, x1);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 1);
+            }
+            416 | 424 | 432 | 1056 | 1064 | 1072 | 488 | 496 | 504 | 1128 | 1136 | 1144 => {
+                let _ = self.dispatch_java_call(x2, off >= 900, x1);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            800 => {
+                // GetIntField
+                let (cls_nm, fnm, _) = self
+                    .jni_fids
+                    .get(&x2)
+                    .cloned()
+                    .unwrap_or_else(|| ("?".into(), "?".into(), "?".into()));
+                let val = match self.jni_objs.get(&x1) {
+                    Some((_, ObjData::Map(m))) => match m.get(&fnm) {
+                        Some(ObjField::Int(v)) => *v,
+                        _ => if fnm.contains("game_id") { 2131 } else { 1 },
+                    },
+                    _ => if fnm.contains("game_id") { 2131 } else { 1 },
+                };
+                self.jni_log
+                    .push((self.phase.clone(), format!("GetIntField({}.{}) -> {}", cls_nm, fnm, val)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, val);
+            }
+            760 => {
+                // GetObjectField
+                let (cls_nm, fnm, _) = self
+                    .jni_fids
+                    .get(&x2)
+                    .cloned()
+                    .unwrap_or_else(|| ("?".into(), "?".into(), "?".into()));
+                let sval = match self.jni_objs.get(&x1) {
+                    Some((_, ObjData::Map(m))) => match m.get(&fnm) {
+                        Some(ObjField::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let ret = if let Some(s) = sval {
+                    self.jni_log
+                        .push((self.phase.clone(), format!("GetObjectField({}.{}) -> {:?}", cls_nm, fnm, s)));
+                    self.make_jstring(&s)
+                } else {
+                    0
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
+            }
+            1352 => {
+                // GetStringUTFChars
+                let s = match self.jni_objs.get(&x1) {
+                    Some((_, ObjData::Str(s))) => s.clone(),
+                    _ => String::new(),
+                };
+                let mut b = s.into_bytes();
+                b.push(0);
+                let p = self.alloc(b.len());
+                let _ = self.api.mem_write(self.uc, p, &b);
+                if x2 != 0 {
+                    let _ = self.api.mem_write(self.uc, x2, &[0u8]);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, p);
+            }
+            1344 => {
+                // GetStringUTFLength
+                let len = match self.jni_objs.get(&x1) {
+                    Some((_, ObjData::Str(s))) => s.len() as u64,
+                    _ => 0,
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, len);
+            }
+            1336 => {
+                // NewStringUTF
+                let s = self.read_cstr(x1, 4096).unwrap_or_default();
+                let tok = self.make_jstring(&s);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tok);
+            }
+            1720 => {
+                // RegisterNatives
+                let cname = self
+                    .jni_classes
+                    .get(&x1)
+                    .cloned()
+                    .unwrap_or_else(|| format!("jclass@0x{:x}", x1));
+                let cnt = x3.min(256) as usize;
+                let mut entries = Vec::with_capacity(cnt);
+                if self.verbose_jni {
+                    println!(
+                        "  [JNI RegisterNatives] class=\"{}\" table=0x{:x} (va=0x{:x}) count={}",
+                        cname,
+                        x2,
+                        x2.saturating_sub(BASE),
+                        cnt
+                    );
+                }
+                for i in 0..cnt {
+                    let mut rec = [0u8; 24];
+                    if self.api.mem_read(self.uc, x2 + (i as u64) * 24, &mut rec).is_err() {
+                        break;
+                    }
+                    let np = r_u64(&rec, 0);
+                    let sp = r_u64(&rec, 8);
+                    let fp = r_u64(&rec, 16);
+                    let nm = self.read_cstr(np, 256).unwrap_or_default();
+                    let sg = self.read_cstr(sp, 512).unwrap_or_default();
+                    let fva = if fp >= BASE { fp - BASE } else { fp };
+                    if self.verbose_jni {
+                        println!("    [{:02}] name='{}'  sig='{}'  fn=0x{:08x}", i, nm, sg, fva);
+                    }
+                    entries.push(NativeMethodEntry {
+                        name: nm,
+                        sig: sg,
+                        fn_va: fva,
+                    });
+                }
+                self.registered_natives.push(RegisteredTable {
+                    class_name: cname.clone(),
+                    table_va: x2.saturating_sub(BASE),
+                    entries,
+                });
+                self.jni_log
+                    .push((self.phase.clone(), format!("RegisterNatives(\"{}\", count={})", cname, cnt)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            1752 => {
+                // GetJavaVM
+                let _ = self.api.mem_write(self.uc, x1, &self.javavm_ptr.to_le_bytes());
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            168 => {
+                // NewGlobalRef
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x1);
+            }
+            136 | 176 | 184 | 1360 | 1824 => {
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            _ => {
+                if self.verbose_jni {
+                    println!("  [JNIEnv+{}] x1=0x{:x} x2=0x{:x} x3=0x{:x}", off, x1, x2, x3);
+                }
+                self.jni_log
+                    .push((self.phase.clone(), format!("JNIEnv+{}(x1=0x{:x}, x2=0x{:x})", off, x1, x2)));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+        }
+    }
+
+    fn handle_stub(&mut self, address: u64) {
+        let Some(name) = self.stubs.get(&address).cloned() else {
+            return;
+        };
+        let x0 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X0);
+        let x1 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X1);
+        let x2 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X2);
+        let x3 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X3);
+
+        match name.as_str() {
+            "pthread_once" => {
+                if self.once_done.insert(x0) {
+                    let _ = self.api.mem_write(self.uc, x0, &2u32.to_le_bytes());
+                    self.api.reg_write_u64(self.uc, UC_ARM64_REG_PC, self.once_tramp);
+                } else {
+                    self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+                }
+            }
+            "malloc" | "_Znwm" | "_Znam" => {
+                let p = self.alloc(x0 as usize);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, p);
+            }
+            "calloc" => {
+                let sz = (x0 as usize).saturating_mul(x1 as usize).min(16 * 1024 * 1024);
+                let p = self.alloc(sz);
+                if sz > 0 {
+                    let zeros = vec![0u8; sz];
+                    let _ = self.api.mem_write(self.uc, p, &zeros);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, p);
+            }
+            "realloc" => {
+                let new_sz = (x1 as usize).min(16 * 1024 * 1024);
+                let p = self.alloc(new_sz);
+                if x0 != 0 && new_sz > 0 {
+                    let old_sz = self.alloc_sizes.get(&x0).copied().unwrap_or(new_sz.min(4096));
+                    let cp = old_sz.min(new_sz);
+                    let data = self.read_bytes(x0, cp);
+                    if !data.is_empty() {
+                        let _ = self.api.mem_write(self.uc, p, &data);
+                    }
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, p);
+            }
+            "free" | "_ZdlPv" | "_ZdaPv" => {}
+            "memcpy" | "memmove" | "__memcpy_chk" => {
+                let n = (x2 as usize).min(16 * 1024 * 1024);
+                if n > 0 {
+                    let data = self.read_bytes(x1, n);
+                    if !data.is_empty() {
+                        let _ = self.api.mem_write(self.uc, x0, &data);
+                    }
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "memset" | "__memset_chk" => {
+                let n = (x2 as usize).min(16 * 1024 * 1024);
+                if n > 0 {
+                    let fill = vec![(x1 & 0xFF) as u8; n];
+                    let _ = self.api.mem_write(self.uc, x0, &fill);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "memcmp" => {
+                let n = (x2 as usize).min(1024 * 1024);
+                let a = self.read_bytes(x0, n);
+                let b = self.read_bytes(x1, n);
+                let r = match a.cmp(&b) {
+                    std::cmp::Ordering::Equal => 0u64,
+                    std::cmp::Ordering::Less => (-1i32 as u32) as u64,
+                    std::cmp::Ordering::Greater => 1u64,
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            "strlen" => {
+                let n = self.read_cstr(x0, 65536).map(|s| s.len() as u64).unwrap_or(0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, n);
+            }
+            "strcpy" | "__strcpy_chk" => {
+                let s = self.read_cstr(x1, 65536).unwrap_or_default();
+                self.write_cstr(x0, &s);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "strncpy" | "__strncpy_chk" => {
+                let lim = (x2 as usize).min(65536);
+                let s = self.read_cstr(x1, lim).unwrap_or_default();
+                let mut b = s.into_bytes();
+                b.truncate(lim);
+                b.resize(lim, 0);
+                let _ = self.api.mem_write(self.uc, x0, &b);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "strcat" | "__strcat_chk" => {
+                let a = self.read_cstr(x0, 65536).unwrap_or_default();
+                let b = self.read_cstr(x1, 65536).unwrap_or_default();
+                self.write_cstr(x0, &(a + &b));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "strcmp" => {
+                let a = self.read_cstr(x0, 4096).unwrap_or_default();
+                let b = self.read_cstr(x1, 4096).unwrap_or_default();
+                let r = match a.cmp(&b) {
+                    std::cmp::Ordering::Equal => 0u64,
+                    std::cmp::Ordering::Less => (-1i32 as u32) as u64,
+                    std::cmp::Ordering::Greater => 1u64,
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            "strncmp" => {
+                let lim = (x2 as usize).min(4096);
+                let a = self.read_cstr(x0, lim).unwrap_or_default();
+                let b = self.read_cstr(x1, lim).unwrap_or_default();
+                let r = match a.cmp(&b) {
+                    std::cmp::Ordering::Equal => 0u64,
+                    std::cmp::Ordering::Less => (-1i32 as u32) as u64,
+                    std::cmp::Ordering::Greater => 1u64,
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            "strchr" | "__strchr_chk" => {
+                let lim = if name == "__strchr_chk" && x2 != 0 { (x2 as usize).min(4096) } else { 4096 };
+                let s = self.read_cstr(x0, lim).unwrap_or_default();
+                let needle = (x1 & 0xFF) as u8;
+                let res = s.as_bytes().iter().position(|&b| b == needle).map(|i| x0 + i as u64).unwrap_or(0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
+            }
+            "strrchr" => {
+                let s = self.read_cstr(x0, 4096).unwrap_or_default();
+                let needle = (x1 & 0xFF) as u8;
+                let res = s.as_bytes().iter().rposition(|&b| b == needle).map(|i| x0 + i as u64).unwrap_or(0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
+            }
+            "strstr" => {
+                let a = self.read_cstr(x0, 4096).unwrap_or_default();
+                let b = self.read_cstr(x1, 4096).unwrap_or_default();
+                let res = a.find(&b).map(|i| x0 + i as u64).unwrap_or(0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
+            }
+            "__system_property_get" => {
+                let key = self.read_cstr(x0, 128).unwrap_or_default();
+                let val = match key.as_str() {
+                    "ro.build.version.sdk" => "33",
+                    "ro.build.version.release" => "13",
+                    "ro.product.cpu.abi" => "arm64-v8a",
+                    "ro.product.model" => "2210132C",
+                    "ro.product.brand" => "Xiaomi",
+                    "ro.hardware" => "qcom",
+                    "ro.build.fingerprint" => "Xiaomi/nuwa/nuwa:13/TKQ1.220905.001/V14.0:user/release-keys",
+                    _ => "",
+                };
+                self.props_queried.push((self.phase.clone(), key, val.to_string()));
+                if x1 != 0 {
+                    self.write_cstr(x1, val);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, val.len() as u64);
+            }
+            "getauxval" => {
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, if x0 == 16 { 0x1FF } else { 0 });
+            }
+            "getpagesize" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 4096),
+            "getcwd" => {
+                let s = format!("/data/data/{}", self.pkg_name);
+                if x0 != 0 && (x1 as usize) > s.len() {
+                    self.write_cstr(x0, &s);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
+            }
+            "mktime" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000),
+            "time" => {
+                if x0 != 0 {
+                    let _ = self.api.mem_write(self.uc, x0, &1_735_130_000u64.to_le_bytes());
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000);
+            }
+            "gettimeofday" => {
+                if x0 != 0 {
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&1_735_130_000u64.to_le_bytes());
+                    buf[8..].copy_from_slice(&123_456u64.to_le_bytes());
+                    let _ = self.api.mem_write(self.uc, x0, &buf);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "clock_gettime" => {
+                if x1 != 0 {
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&1_735_130_000u64.to_le_bytes());
+                    buf[8..].copy_from_slice(&123_456_789u64.to_le_bytes());
+                    let _ = self.api.mem_write(self.uc, x1, &buf);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "open" => {
+                let p = self.read_cstr(x0, 256).unwrap_or_default();
+                let fd = if self.deep { self.vfs_open(&p, x1) } else { -1 };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, fd as u64);
+            }
+            "close" => {
+                self.open_fds.remove(&x0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "read" => {
+                let res = if let Some((_, data, pos)) = self.open_fds.get_mut(&x0) {
+                    let end = (*pos + x2 as usize).min(data.len());
+                    let chunk = data[*pos..end].to_vec();
+                    *pos = end;
+                    if !chunk.is_empty() {
+                        let _ = self.api.mem_write(self.uc, x1, &chunk);
+                    }
+                    chunk.len() as u64
+                } else {
+                    (-9i64) as u64
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
+            }
+            "fopen" => {
+                if !self.deep {
+                    self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+                } else {
+                    let p = self.read_cstr(x0, 256).unwrap_or_default();
+                    let mode = self.read_cstr(x1, 16).unwrap_or_else(|| "r".into());
+                    let flags = if mode.contains('w') || mode.contains('a') { 0x40 } else { 0 };
+                    let fd = self.vfs_open(&p, flags);
+                    if fd >= 0 {
+                        let fp = self.alloc(16);
+                        let _ = self.api.mem_write(self.uc, fp, &(fd as u64).to_le_bytes());
+                        self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, fp);
+                    } else {
+                        self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+                    }
+                }
+            }
+            "fclose" => {
+                if x0 != 0 {
+                    if let Some(fd) = self.read_u64_mem(x0) {
+                        self.open_fds.remove(&fd);
+                    }
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "fread" => {
+                let fd = if x3 != 0 { self.read_u64_mem(x3).unwrap_or(u64::MAX) } else { u64::MAX };
+                let total = (x1 as usize).saturating_mul(x2 as usize);
+                let out_cnt = if total == 0 {
+                    0u64
+                } else if let Some((_, data, pos)) = self.open_fds.get_mut(&fd) {
+                    let end = (*pos + total).min(data.len());
+                    let chunk = data[*pos..end].to_vec();
+                    *pos = end;
+                    if !chunk.is_empty() {
+                        let _ = self.api.mem_write(self.uc, x0, &chunk);
+                    }
+                    (chunk.len() / (x1.max(1) as usize)) as u64
+                } else {
+                    0
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out_cnt);
+            }
+            "fgets" => {
+                let fd = if x2 != 0 { self.read_u64_mem(x2).unwrap_or(u64::MAX) } else { u64::MAX };
+                let ret = if let Some((_, data, pos)) = self.open_fds.get_mut(&fd) {
+                    if *pos >= data.len() {
+                        0u64
+                    } else {
+                        let rel_nl = data[*pos..].iter().position(|&b| b == b'\n');
+                        let end = rel_nl.map(|k| *pos + k + 1).unwrap_or(data.len());
+                        let lim = (x1 as usize).saturating_sub(1);
+                        let stop = end.min(*pos + lim);
+                        let mut chunk = data[*pos..stop].to_vec();
+                        *pos = stop;
+                        chunk.push(0);
+                        let _ = self.api.mem_write(self.uc, x0, &chunk);
+                        x0
+                    }
+                } else {
+                    0
+                };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
+            }
+            "access" => {
+                let p = self.read_cstr(x0, 256).unwrap_or_default();
+                self.vfs_log.push((self.phase.clone(), "access", p.clone(), x1));
+                let r = if self.deep && self.vfs_files.contains_key(&p) { 0u64 } else { (-1i64) as u64 };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
+            }
+            "stat" | "lstat" => {
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, (-1i64) as u64);
+            }
+            "dlopen" => {
+                let p = self.read_cstr(x0, 256).unwrap_or_default();
+                self.dlopen_log.push((self.phase.clone(), p, x1));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "dlsym" => {
+                let p = self.read_cstr(x1, 256).unwrap_or_default();
+                self.dlsym_log.push((self.phase.clone(), x0, p));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "__android_log_print" => {
+                let tag = self.read_cstr(x1, 128).unwrap_or_default();
+                let fmt = self.read_cstr(x2, 256).unwrap_or_default();
+                let msg = if fmt == "%s" { self.read_cstr(x3, 512).unwrap_or(fmt.clone()) } else { fmt };
+                self.android_logs.push((self.phase.clone(), tag, msg));
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "vsnprintf" => {
+                let lim = x1 as usize;
+                let fmt = self.read_cstr(x2, 512).unwrap_or_default();
+                let mut out = fmt.as_bytes().to_vec();
+                if lim > 0 {
+                    out.truncate(lim.saturating_sub(1));
+                    out.push(0);
+                    let _ = self.api.mem_write(self.uc, x0, &out);
+                }
+                if !fmt.is_empty() {
+                    self.android_logs.push((self.phase.clone(), "ACE_FMT".into(), fmt));
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out.len().saturating_sub(1) as u64);
+            }
+            "snprintf" | "sprintf" | "__snprintf_chk" => {
+                let (fmt_ptr, lim) = if name == "__snprintf_chk" {
+                    (x3, x1 as usize)
+                } else if name == "snprintf" {
+                    (x2, x1 as usize)
+                } else {
+                    (x1, 256usize)
+                };
+                let fmt = self.read_cstr(fmt_ptr, 256).unwrap_or_default();
+                let mut out = fmt.into_bytes();
+                if lim > 0 {
+                    out.truncate(lim.saturating_sub(1));
+                    out.push(0);
+                    let _ = self.api.mem_write(self.uc, x0, &out);
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out.len().saturating_sub(1) as u64);
+            }
+            "fwrite" => {
+                let cnt = (x1 as usize).saturating_mul(x2 as usize).min(256);
+                if x0 != 0 && cnt > 0 {
+                    let raw = self.read_bytes(x0, cnt);
+                    if !raw.is_empty() {
+                        let msg = String::from_utf8_lossy(&raw).trim().to_string();
+                        self.android_logs.push((self.phase.clone(), "LOG_FILE".into(), msg));
+                    }
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x2);
+            }
+            "localtime" => {
+                let tm_buf = self.alloc(64);
+                let mut tm = [0u8; 36];
+                let vals = [0i32, 15, 21, 25, 11, 126, 5, 359, 0];
+                for (i, &v) in vals.iter().enumerate() {
+                    tm[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                let _ = self.api.mem_write(self.uc, tm_buf, &tm);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tm_buf);
+            }
+            "rand" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0x1234_5678),
+            "pthread_create" => {
+                let entry_va = if x2 >= BASE { x2 - BASE } else { x2 };
+                self.threads_spawned.push((self.phase.clone(), entry_va, x3));
+                if x0 != 0 {
+                    let tid = 0x77000 + self.threads_spawned.len() as u64;
+                    let _ = self.api.mem_write(self.uc, x0, &tid.to_le_bytes());
+                }
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "__cxa_guard_acquire" => {
+                let ret = if self.guard_done.insert(x0) { 1u64 } else { 0u64 };
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
+            }
+            "__cxa_guard_release" | "__cxa_guard_abort" => {
+                let _ = self.api.mem_write(self.uc, x0, &1u64.to_le_bytes());
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "pthread_key_create" => {
+                let k = self.next_tls_key;
+                self.next_tls_key += 1;
+                let _ = self.api.mem_write(self.uc, x0, &(k as u32).to_le_bytes());
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "pthread_setspecific" => {
+                self.tls_keys.insert(x0, x1);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            "pthread_getspecific" => {
+                let v = self.tls_keys.get(&x0).copied().unwrap_or(0);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, v);
+            }
+            "__errno" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, self.errno_ptr),
+            "getpid" | "gettid" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 12345),
+            "getenv" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0),
+            "__cxa_atexit"
+            | "pthread_mutex_init"
+            | "pthread_mutex_lock"
+            | "pthread_mutex_unlock"
+            | "pthread_mutex_destroy"
+            | "pthread_mutexattr_init"
+            | "pthread_mutexattr_settype"
+            | "pthread_mutexattr_destroy"
+            | "pthread_rwlock_init"
+            | "pthread_rwlock_rdlock"
+            | "pthread_rwlock_wrlock"
+            | "pthread_rwlock_unlock"
+            | "pthread_cond_init"
+            | "pthread_cond_signal"
+            | "pthread_cond_broadcast"
+            | "pthread_attr_init"
+            | "pthread_attr_setdetachstate"
+            | "pthread_attr_setstacksize"
+            | "pthread_attr_destroy"
+            | "madvise"
+            | "mprotect"
+            | "mkdir"
+            | "sem_init"
+            | "unlink"
+            | "srand"
+            | "usleep"
+            | "sleep"
+            | "nanosleep" => {
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+            _ => {
+                self.unhandled_imports.insert(name);
+                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
+            }
+        }
+    }
+
+    fn handle_intr(&mut self) {
+        let pc = self.api.reg_read_u64(self.uc, UC_ARM64_REG_PC);
+        let x8 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X8);
+        let x0 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X0);
+        let x1 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X1);
+        let x2 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X2);
+        let x3 = self.api.reg_read_u64(self.uc, UC_ARM64_REG_X3);
+        let nm = syscall_name(x8);
+        let mut detail = String::new();
+
+        let ret: u64 = match x8 {
+            222 => {
+                // mmap
+                let sz = align_up(x1.max(PAGE));
+                let addr = self.mmap_ptr;
+                self.mmap_ptr = self.mmap_ptr.saturating_add(sz + PAGE);
+                let _ = self.api.mem_map(self.uc, addr, sz as usize, UC_PROT_ALL);
+                self.mmap_regions.push((addr, sz));
+                detail = format!("addr=0x{:x} len=0x{:x} prot=0x{:x}", addr, sz, x2);
+                addr
+            }
+            226 | 215 => {
+                // mprotect / munmap
+                detail = format!("addr=0x{:x} len=0x{:x}", x0, x1);
+                0
+            }
+            172 | 178 => 12345, // getpid / gettid
+            173 => 1000,        // getppid
+            174 => 10234,       // getuid
+            113 => {
+                // clock_gettime
+                if x1 != 0 {
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&1_735_130_000u64.to_le_bytes());
+                    buf[8..].copy_from_slice(&123_456_789u64.to_le_bytes());
+                    let _ = self.api.mem_write(self.uc, x1, &buf);
+                }
+                0
+            }
+            169 => {
+                // gettimeofday
+                if x0 != 0 {
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&1_735_130_000u64.to_le_bytes());
+                    buf[8..].copy_from_slice(&123_456u64.to_le_bytes());
+                    let _ = self.api.mem_write(self.uc, x0, &buf);
+                }
+                0
+            }
+            56 => {
+                // openat(dirfd, path, flags, mode)
+                let p = self.read_cstr(x1, 256).unwrap_or_default();
+                detail = format!("path={:?} flags=0x{:x}", p, x2);
+                if self.deep {
+                    self.vfs_open(&p, x2) as u64
+                } else {
+                    (-2i64) as u64
+                }
+            }
+            57 => {
+                self.open_fds.remove(&x0);
+                0
+            }
+            63 => {
+                // read(fd, buf, count)
+                if let Some((_, data, pos)) = self.open_fds.get_mut(&x0) {
+                    let end = (*pos + x2 as usize).min(data.len());
+                    let chunk = data[*pos..end].to_vec();
+                    *pos = end;
+                    if !chunk.is_empty() {
+                        let _ = self.api.mem_write(self.uc, x1, &chunk);
+                    }
+                    chunk.len() as u64
+                } else {
+                    (-9i64) as u64
+                }
+            }
+            64 => {
+                // write
+                x2
+            }
+            48 => {
+                // faccessat
+                let p = self.read_cstr(x1, 256).unwrap_or_default();
+                detail = format!("path={:?}", p);
+                if self.deep && self.vfs_files.contains_key(&p) {
+                    0
+                } else {
+                    (-2i64) as u64
+                }
+            }
+            78 => {
+                // readlinkat
+                let p = self.read_cstr(x1, 256).unwrap_or_default();
+                detail = format!("path={:?} buf=0x{:x} sz={}", p, x2, x3);
+                (-2i64) as u64
+            }
+            79 | 80 => (-2i64) as u64,
+            _ => (-1i64) as u64,
+        };
+
+        self.syscalls
+            .push((self.phase.clone(), pc.saturating_sub(BASE), x8, nm, detail));
+        self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
+    }
+
+    fn call(&mut self, phase: &str, va: u64, args: &[u64], max_insns: usize) -> (Option<u64>, Option<String>) {
+        self.phase = phase.to_string();
+        let sp = STACK_BASE + (STACK_SIZE as u64) - 0x4000;
+        self.api.reg_write_u64(self.uc, UC_ARM64_REG_SP, sp);
+        self.api.reg_write_u64(self.uc, UC_ARM64_REG_LR, STOP_ADDR);
+        let arg_regs = [
+            UC_ARM64_REG_X0,
+            UC_ARM64_REG_X1,
+            UC_ARM64_REG_X2,
+            UC_ARM64_REG_X3,
+            UC_ARM64_REG_X4,
+            UC_ARM64_REG_X5,
+        ];
+        for (&r, &v) in arg_regs.iter().zip(args.iter()) {
+            self.api.reg_write_u64(self.uc, r, v);
+        }
+        let addr = if va >= BASE { va } else { BASE + va };
+        match self.api.emu_start(self.uc, addr, STOP_ADDR, max_insns) {
+            Ok(()) => (Some(self.api.reg_read_u64(self.uc, UC_ARM64_REG_X0)), None),
+            Err(e) => (None, Some(e)),
+        }
+    }
+}
+
+extern "C" fn cb_stub(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
+    st.handle_stub(address);
+}
+
+extern "C" fn cb_jni(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
+    st.handle_jni(address);
+}
+
+extern "C" fn cb_intr(_uc: UcHandle, _intno: u32, user_data: *mut c_void) {
+    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
+    st.handle_intr();
+}
+
+extern "C" fn cb_unmapped(
+    _uc: UcHandle,
+    _access: i32,
+    _address: u64,
+    _size: i32,
+    _value: i64,
+    _user_data: *mut c_void,
+) -> bool {
+    false
+}
+
+extern "C" fn cb_watch(
+    uc: UcHandle,
+    _access: i32,
+    address: u64,
+    size: i32,
+    value: i64,
+    user_data: *mut c_void,
+) {
+    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
+    let pc = st.api.reg_read_u64(uc, UC_ARM64_REG_PC);
+    st.watch_hits
+        .push((pc.saturating_sub(BASE), address.saturating_sub(BASE), size, value));
+}
+
+pub fn introspect_bytes(
+    raw: &[u8],
+    deep: bool,
+    pkg_name: &str,
+    assets_dir: Option<&str>,
+    watch_ranges: &[(u64, u64)],
+    verbose_jni: bool,
+    unicorn_lib: Option<&str>,
+) -> Result<EmuIntrospection, String> {
+    let api = UnicornApi::load(unicorn_lib)?;
+    let elf = Elf64::parse(raw.to_vec())?;
+    let uc = api.open_arm64()?;
+    api.reg_write_u64(uc, UC_ARM64_REG_CPACR_EL1, 3 << 20);
+
+    api.mem_map(uc, STACK_BASE, STACK_SIZE, UC_PROT_ALL)?;
+    api.mem_map(uc, HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)?;
+    api.mem_map(uc, TLS_BASE, 0x10000, UC_PROT_ALL)?;
+    api.mem_map(uc, JNI_BASE, 0x10000, UC_PROT_ALL)?;
+    api.mem_map(uc, STUB_BASE, 0x100000, UC_PROT_ALL)?;
+    api.mem_map(uc, STOP_ADDR, 0x1000, UC_PROT_ALL)?;
+    api.mem_write(uc, TLS_BASE + 0x28, &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes())?;
+    api.reg_write_u64(uc, UC_ARM64_REG_TPIDR_EL0, TLS_BASE);
+
+    let once_tramp = STUB_BASE + 0xF0000;
+    let tramp: [u32; 5] = [0xA9BF_7BFD, 0xD63F_0020, 0xD280_0000, 0xA8C1_7BFD, 0xD65F_03C0];
+    let mut tb = [0u8; 20];
+    for (i, ins) in tramp.iter().enumerate() {
+        tb[i * 4..(i + 1) * 4].copy_from_slice(&ins.to_le_bytes());
+    }
+    api.mem_write(uc, once_tramp, &tb)?;
+
+    let mut state = Box::new(EmuState {
+        api: &api,
+        uc,
+        deep,
+        verbose_jni,
+        pkg_name: pkg_name.to_string(),
+        phase: "init".into(),
+        heap_ptr: HEAP_BASE + 0x1000,
+        mmap_ptr: MMAP_BASE,
+        alloc_sizes: BTreeMap::new(),
+        stubs: BTreeMap::new(),
+        sym_addrs: BTreeMap::new(),
+        init_array: Vec::new(),
+        javavm_ptr: JNI_BASE,
+        jnienv_ptr: JNI_BASE + 0x200,
+        jni_handlers: BTreeMap::new(),
+        jni_classes: BTreeMap::new(),
+        jni_objs: BTreeMap::new(),
+        jni_mids: BTreeMap::new(),
+        jni_fids: BTreeMap::new(),
+        next_jobj: 0x6200_0100,
+        next_mid: 0x6300_0100,
+        next_fid: 0x6400_0100,
+        once_done: BTreeSet::new(),
+        guard_done: BTreeSet::new(),
+        tls_keys: BTreeMap::new(),
+        next_tls_key: 1,
+        errno_ptr: TLS_BASE + 0x200,
+        once_tramp,
+        vfs_files: BTreeMap::new(),
+        open_fds: BTreeMap::new(),
+        next_fd: 10,
+        registered_natives: Vec::new(),
+        mmap_regions: Vec::new(),
+        threads_spawned: Vec::new(),
+        syscalls: Vec::new(),
+        vfs_log: Vec::new(),
+        jni_log: Vec::new(),
+        props_queried: Vec::new(),
+        dlopen_log: Vec::new(),
+        dlsym_log: Vec::new(),
+        android_logs: Vec::new(),
+        unhandled_imports: BTreeSet::new(),
+        watch_hits: Vec::new(),
+    });
+
+    if deep {
+        state.init_vfs(assets_dir);
+    }
+    state.load_elf(&elf)?;
+    state.setup_jni();
+    let _ = state.javavm_vt_field();
+
+    let uptr = (&mut *state as *mut EmuState<'_>).cast::<c_void>();
+    api.hook_add_code(uc, cb_stub, uptr, STUB_BASE, STUB_BASE + 0xE0000)?;
+    api.hook_add_code(uc, cb_jni, uptr, JNI_BASE + 0x4000, JNI_BASE + 0xF000)?;
+    api.hook_add_intr(uc, cb_intr, uptr)?;
+    api.hook_add_mem_unmapped(uc, cb_unmapped, uptr)?;
+    for &(s, e) in watch_ranges {
+        let _ = api.hook_add_mem_write(uc, cb_watch, uptr, BASE + s, BASE + e);
+    }
+
+    let inits = state.init_array.clone();
+    let mut init_errors = 0usize;
+    for (i, &(_, tgt)) in inits.iter().enumerate() {
+        let ph = format!("init[{}]", i);
+        let (_, err) = state.call(&ph, tgt, &[], 2_000_000);
+        if err.is_some() {
+            init_errors += 1;
+        }
+    }
+
+    let mut onload_ret = None;
+    let mut onload_err = None;
+    if let Some(&onload_va) = state.sym_addrs.get("JNI_OnLoad") {
+        let jvm = state.javavm_ptr;
+        let max_n = if deep { 50_000_000 } else { 15_000_000 };
+        let (r, e) = state.call("JNI_OnLoad", onload_va, &[jvm, 0], max_n);
+        onload_ret = r;
+        onload_err = e;
+    }
+
+    let res = EmuIntrospection {
+        onload_ret,
+        registered_natives: state.registered_natives.clone(),
+        mmap_regions: state.mmap_regions.clone(),
+        threads_spawned: state.threads_spawned.clone(),
+        syscalls: state.syscalls.clone(),
+        vfs_log: state.vfs_log.clone(),
+        jni_log: state.jni_log.clone(),
+        props_queried: state.props_queried.clone(),
+        dlopen_log: state.dlopen_log.clone(),
+        dlsym_log: state.dlsym_log.clone(),
+        android_logs: state.android_logs.clone(),
+        unhandled_imports: state.unhandled_imports.clone(),
+        init_errors,
+        onload_err,
+        watch_hits: state.watch_hits.clone(),
+    };
+
+    drop(state);
+    api.close(uc);
+    Ok(res)
+}
+
+pub fn run_emu_check(unicorn_lib: Option<&str>) {
+    match UnicornApi::load(unicorn_lib) {
+        Ok(api) => {
+            let (maj, min, packed) = api.version();
+            println!(
+                "[OK] Unicorn Engine loaded: v{}.{} (packed=0x{:x})",
+                maj, min, packed
+            );
+            println!("     Path: {}", api.loaded_from);
+        }
+        Err(e) => {
+            eprintln!("[MISS] {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+pub fn run_emu_cli(
+    so_path: &str,
+    deep: bool,
+    pkg_name: &str,
+    assets_dir: Option<&str>,
+    watch_ranges: &[(u64, u64)],
+    unicorn_lib: Option<&str>,
+) {
+    let raw = std::fs::read(so_path).expect("failed to read SO file");
+    let res = introspect_bytes(
+        &raw,
+        deep,
+        pkg_name,
+        assets_dir,
+        watch_ranges,
+        true,
+        unicorn_lib,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("emu error: {}", e);
+        std::process::exit(1);
+    });
+
+    println!("\n=== Pure-Rust Unicorn Emulation Summary ({}) ===", so_path);
+    println!("  init_errors:   {}", res.init_errors);
+    println!(
+        "  JNI_OnLoad:    {} (err={:?})",
+        res.onload_ret.map(|v| format!("0x{:x}", v)).unwrap_or_else(|| "None".into()),
+        res.onload_err
+    );
+    println!("  JNI tables:    {}", res.registered_natives.len());
+    for t in &res.registered_natives {
+        println!(
+            "    class=\"{}\" table=0x{:08x} count={}",
+            t.class_name,
+            t.table_va,
+            t.entries.len()
+        );
+    }
+    if !res.mmap_regions.is_empty() {
+        println!("  mmap JIT:      {} regions", res.mmap_regions.len());
+        for (a, s) in &res.mmap_regions {
+            println!("    0x{:08x} (size=0x{:x})", a, s);
+        }
+    }
+    if !res.threads_spawned.is_empty() {
+        println!("  threads:       {} spawned", res.threads_spawned.len());
+        for (ph, entry, arg) in &res.threads_spawned {
+            println!("    [{}] entry=0x{:08x} arg=0x{:x}", ph, entry, arg);
+        }
+    }
+    if !res.watch_hits.is_empty() {
+        println!("  watch hits:    {}", res.watch_hits.len());
+        for (pc, addr, sz, val) in res.watch_hits.iter().take(12) {
+            println!("    pc=0x{:08x} write=0x{:08x} sz={} val=0x{:x}", pc, addr, sz, val);
+        }
+    }
+    println!("  syscalls seen: {}", res.syscalls.len());
+    if deep {
+        println!("  VFS accesses:  {}", res.vfs_log.len());
+        println!("  props queried: {}", res.props_queried.len());
+        println!("  dlopen/dlsym:  {}/{}", res.dlopen_log.len(), res.dlsym_log.len());
+        println!("  android logs:  {}", res.android_logs.len());
+    }
+    if !res.unhandled_imports.is_empty() {
+        println!("  unhandled:     {:?}", res.unhandled_imports);
+    }
+}
