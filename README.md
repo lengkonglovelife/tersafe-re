@@ -103,19 +103,10 @@ tersafe-re deflat-patch ./libs/libqimei.so --out ./patched/libqimei_deflat.so
 # BINOBF / JPT 间接跳转原位补丁 + IDAPython xref 脚本
 tersafe-re binobf-recover ./libs/libtprt.so --out ./out/tprt_edges.md --ida ./out/apply_tprt.py --patch-out ./patched/libtprt_patched.so
 
-# Unicorn 深度模拟（模拟 VFS、JNI 反射、mmap JIT 与线程创建）
+# Unicorn 模拟（模拟 VFS、JNI 反射、mmap JIT 与线程创建）
 tersafe-re emu ./libs/libtersafe.so --deep --pkg com.example.app --assets-dir ./assets
 ```
 
-## 发布到 GitHub
-
-```bash
-git init -b main
-git add .
-git commit -m "Release tersafe-re v1.0.0 (pure Rust)"
-git remote add origin https://github.com/<your-user>/tersafe-re.git
-git push -u origin main
-```
 
 ## 免责声明与许可
 
