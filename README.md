@@ -1,27 +1,34 @@
 # tersafe-re
 
-`tersafe-re` 是一个面向 **Android ARM64 ELF 原生库** 的 **纯 Rust 一体化** 逆向分析、字符串解密、反混淆、反虚拟化、Unicorn 动态模拟与自动化恢复工具。
+`tersafe-re` 是一个面向 **Android ARM64 ELF 原生库** 的 **纯 Rust 一体化** 逆向分析、字符串解密、反混淆、反虚拟化、检测功能函数扫描、Unicorn 动态模拟与自动化恢复工具。
 
 - **零外部 Rust crate 依赖**（仅使用 Rust 标准库 `std`）
-- **零 Python 运行时依赖**（原有 Python 模拟、补丁、IR 提升与流水线脚本已全部重写为纯 Rust）
-- **单二进制交付**，动态模拟模块在运行时按需通过原生 C FFI 加载 `libunicorn` 共享库（静态分析、解密、IR 提升与静态补丁无需任何动态库）
+- **零 Python 运行时依赖**（静态分析、解密、补丁、检测函数扫描、IR 提升与动态模拟流水线全部纯 Rust 实现）
+- **单二进制交付**，动态模拟模块在运行时按需通过原生 C FFI 加载 `libunicorn` 共享库（静态分析、解密、检测扫描、IR 提升与静态补丁无需任何动态库）
+
+## 版本与变更
+
+当前版本：**`v1.1.0`**（详见 [CHANGELOG.md](CHANGELOG.md)）。
+
+- `v1.1.0` 新增 `src/detect.rs` 与 `detect-scan` 子命令，支持一键自动识别并分类 8 大类安全检测函数、直调 `SVC #0`、敏感 PLT 调用与解密串引用，导出 Markdown / JSON / IDA 9.x 批量标注脚本。
 
 ## 模块架构
 
 ```text
-tersafe-re v1.0.0 (Pure Rust, zero crates, zero Python)
+tersafe-re v1.1.0 (Pure Rust, zero crates, zero Python)
 └── src/
-    ├── main.rs          CLI 入口与 19 个子命令调度
+    ├── main.rs          CLI 入口与 20 个子命令调度
     ├── arm64.rs         AArch64 官方位域解码 (DecodeBitMasks) / 编码 / 条件求值
     ├── elf.rs           ELF64、节表、符号表、PT_LOAD、RELA 与 .eh_frame FDE 解析
     ├── strings.rs       ACE 100-decryptor 字符串池静态识别与校验解密
     ├── tprt_strings.rs  libtprt 100-handler 滚加 XOR 字符串池纯 Rust 静态解密
+    ├── detect.rs        8 大维度安全检测功能函数自动扫描、分类、JSON/MD 与 IDA 9.x 脚本生成
     ├── devirt.rs        VM / CFF / Trampoline 热点扫描与函数特征分类
     ├── vm_lift.rs       解密 handler 代数步进 / pfn 数组 / mUTiVmP opcode 语义 IR 提升
     ├── cfg.rs           控制流平坦化 (CFF) 恢复与 Graphviz DOT 导出
     ├── deflat_patch.rs  OLLVM BCF 不透明谓词折叠与 CFF 去平坦化原位补丁
     ├── secsdk.rs        NetEase mUTiVmP 256-opcode 跳转表静态分析
-    ├── qimei.rs         QIMEI 滚动 XOR 解密、24B/32B RegisterNatives 与直调 SVC 扫描
+    ├── qimei.rs         QIMEI 滚动 XOR 解密、24B/32B RegisterNatives 与完整 ARM64 SVC 扫描
     ├── binobf.rs        BINOBF / JPT 间接跳转扫描、静态边求解、IDAPython 与原位补丁
     ├── unicorn_ffi.rs   跨平台零依赖 Unicorn Engine 2.x 动态库 FFI 加载器
     ├── emu.rs           纯 Rust ARM64 ELF 模拟器（VFS / JNI 反射 / libc / SVC / mmap JIT）
@@ -37,14 +44,15 @@ tersafe-re v1.0.0 (Pure Rust, zero crates, zero Python)
 ```bash
 git clone https://github.com/your-org/tersafe-re.git
 cd tersafe-re
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 输出产物：`target/release/tersafe-re`（Windows 为 `target/release/tersafe-re.exe`）。
 
-### 2. 静态测试与可选动态模拟环境
+### 2. 可选动态模拟环境
 
-静态分析、字符串解密、IR 提升、BINOBF/JPT/CFF 补丁等能力开箱即用。如需启用 `emu` 与 `auto-recover` 中的 Unicorn 动态门控，请确保系统中存在 Unicorn Engine 2.x 动态库（`unicorn.dll` / `libunicorn.so.2` / `libunicorn.dylib`），然后运行：
+静态分析、字符串解密、检测函数扫描、IR 提升、BINOBF/JPT/CFF 补丁等能力开箱即用。如需启用 `emu` 与 `auto-recover` 中的 Unicorn 动态门控，请确保系统中存在 Unicorn Engine 2.x 动态库（`unicorn.dll` / `libunicorn.so.2` / `libunicorn.dylib`），然后运行：
 
 ```bash
 ./target/release/tersafe-re emu-check
@@ -56,9 +64,9 @@ cargo build --release
 3. 可执行文件同级目录
 4. 系统库搜索路径与常见 Python `unicorn/lib` 安装目录
 
-## CLI 命令参考
+## CLI 命令参考（20 个子命令）
 
-### 静态分析与补丁（无需动态库）
+### 静态分析、检测扫描与补丁（无需动态库）
 
 | 命令 | 说明 |
 |---|---|
@@ -67,6 +75,7 @@ cargo build --release
 | `tersafe-re scan-vm <elf>` | 扫描 `BR`/`BLR`/`SVC`/`NZCV` 密度与 4KB 热点窗口 |
 | `tersafe-re decrypt-strings <elf> [--out <txt>]` | 静态解密 ACE 100-decryptor 字符串池 |
 | `tersafe-re tprt-strings <so> [--out <txt>] [--disp <va>] [--pool <va>] [--cache <va>] [--table <va>]` | 纯 Rust 静态解密 `libtprt` 100-handler 滚加 XOR 字符串池 |
+| `tersafe-re detect-scan <elf> [--out-md <md>] [--out-ida <py>] [--out-json <json>] [--tprt-disp <va>] [--tprt-pool <va>] [--tprt-table <va>] [--qimei-pool <va>]` | 跨串池 + `.data` XOR + `SVC #0` + PLT 自动扫描并分类 8 大检测类别，导出报告与 IDA 9.x 标注脚本 |
 | `tersafe-re vm-funcs <elf> [--named-only] [--out <md>]` | 分类并导出疑似 VM/CFF/跳表函数 |
 | `tersafe-re vm-lift [--tprt <so>] [--tprt-table <va>] [--tprt-pfn <va>] [--secsdk <so>] [--secsdk-table <va>] [--out <txt>]` | 提取解密表代数步进、函数指针表分类与 `mUTiVmP` opcode 语义 IR |
 | `tersafe-re devirt <elf> --va <addr> [--out <txt>]` | 对单个函数执行静态反虚拟化剖析 |
@@ -93,23 +102,20 @@ cargo build --release
 # 一键全自动分析与门控补丁（输出 JSON 清单、Markdown 汇总与 IDA 脚本）
 tersafe-re auto-recover ./libs --out-dir ./out --cache-dir ./patched
 
+# 扫描安全检测功能函数并同时输出报告、JSON 与 IDA 9.x 标注脚本
+tersafe-re detect-scan ./libs/libtersafe.so \
+  --out-md ./out/detect_tersafe.md \
+  --out-json ./out/detect_tersafe.json \
+  --out-ida ./out/ida_mark_tersafe.py
+
 # 纯 Rust 静态解密隐藏字符串池与语义 IR 提升
 tersafe-re tprt-strings ./libs/libtprt.so --out ./out/tprt_strings.txt
 tersafe-re vm-lift --tprt ./libs/libtprt.so --secsdk ./libs/libsecsdk.so --out ./out/vm_ir.txt
 
 # OLLVM 不透明谓词折叠与 CFF 去平坦化补丁
-tersafe-re deflat-patch ./libs/libqimei.so --out ./patched/libqimei_deflat.so
-
-# BINOBF / JPT 间接跳转原位补丁 + IDAPython xref 脚本
-tersafe-re binobf-recover ./libs/libtprt.so --out ./out/tprt_edges.md --ida ./out/apply_tprt.py --patch-out ./patched/libtprt_patched.so
-
-# Unicorn 模拟（模拟 VFS、JNI 反射、mmap JIT 与线程创建）
-tersafe-re emu ./libs/libtersafe.so --deep --pkg com.example.app --assets-dir ./assets
+tersafe-re deflat-patch ./libs/libsample.so --out ./patched/libsample_patched.so
 ```
 
+## 开源许可
 
-## 免责声明与许可
-
-本项目仅供安全研究、兼容性分析、二进制审计与学术教学使用，不包含任何专有二进制样本或商业软件资产。请仅在拥有合法授权的本地样本上运行。
-
-基于 [MIT License](LICENSE) 开源。
+MIT License — 详见 [LICENSE](LICENSE)。
