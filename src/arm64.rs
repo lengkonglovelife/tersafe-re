@@ -156,6 +156,20 @@ pub fn encode_b(from: u64, to: u64) -> Option<u32> {
 }
 
 #[inline]
+pub fn encode_bl(from: u64, to: u64) -> Option<u32> {
+    let delta = (to as i64).wrapping_sub(from as i64);
+    if (delta & 3) != 0 || !(-0x0800_0000..=0x07FF_FFFC).contains(&delta) {
+        return None;
+    }
+    Some(0x9400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF))
+}
+
+#[inline]
+pub fn is_blr(insn: u32) -> bool {
+    (insn & 0xFFFF_FC1F) == 0xD63F_0000
+}
+
+#[inline]
 pub fn encode_b_cond(from: u64, to: u64, cond4: u32) -> Option<u32> {
     let delta = (to as i64).wrapping_sub(from as i64);
     if (delta & 3) != 0 || !(-0x10_0000..=0xF_FFFC).contains(&delta) {

@@ -10,8 +10,10 @@ use crate::detect::{render_detect_markdown, scan_detection_functions, DetectOpti
 use crate::devirt::{find_plt_targets, profile_func, scan_vm_and_cff};
 use crate::elf::{bind_str, type_str, Elf64};
 use crate::emu::{introspect_bytes, introspect_bytes_ext, save_mmap_dumps, EmuIntrospection, RegisteredTable};
+use crate::objvm::unpack_and_rebuild_objvm_static;
 use crate::qimei::{run_qimei_analyze, scan_direct_syscalls};
 use crate::strings::{find_all_decryptors, scan_and_decrypt_all};
+use crate::tp_unpack::try_tp_unpack_in_memory;
 use crate::tprt_strings::{
     auto_locate_tprt_pool, decrypt_tprt_pool, format_tprt_strings_report, DEFAULT_CACHE_VA,
     DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_TABLE_VA,
@@ -152,12 +154,40 @@ fn process_one_so(
 ) -> PipelineRecord {
     let name = so_path.file_name().unwrap().to_string_lossy().into_owned();
     let stem = so_path.file_stem().unwrap().to_string_lossy().into_owned();
-    let raw = fs::read(so_path).expect("failed to read SO file");
+    let mut raw = fs::read(so_path).expect("failed to read SO file");
     let size = raw.len();
     println!("\n[+] Processing {} ({} B)", name, size);
 
-    let elf = Elf64::parse(raw.clone()).expect("failed to parse ELF64");
     let mut stage_notes = Vec::new();
+    if let Some(tp_sum) = try_tp_unpack_in_memory(&mut raw, &name) {
+        println!(
+            "  TP Static Unpack: seed=0x{:08x} xor=0x{:02x} rodata=0x{:x}B dis12imp={}/{} init_array=0x{:x}({})",
+            tp_sum.key_seed,
+            tp_sum.xor_key,
+            tp_sum.rodata_size,
+            tp_sum.dis12imp_shifted_imports,
+            tp_sum.dis12imp_total_rela,
+            tp_sum.orig_init_array_rva,
+            tp_sum.orig_init_array_count
+        );
+        let up_path = cache_dir.join(format!("{}_tp_static_unpacked.so", stem));
+        let _ = fs::write(&up_path, &raw);
+        stage_notes.push((
+            "tp_static_unpack".into(),
+            format!(
+                "seed=0x{:08x}, xor=0x{:02x}, rodata=0x{:x}B, dis12imp={}/{}, init_array=0x{:x}({})",
+                tp_sum.key_seed,
+                tp_sum.xor_key,
+                tp_sum.rodata_size,
+                tp_sum.dis12imp_shifted_imports,
+                tp_sum.dis12imp_total_rela,
+                tp_sum.orig_init_array_rva,
+                tp_sum.orig_init_array_count
+            ),
+        ));
+    }
+
+    let elf = Elf64::parse(raw.clone()).expect("failed to parse ELF64");
 
     // ── Stage 1: Static triage ──
     let named_md = out_dir.join(format!("{}_named_functions.md", stem));
@@ -195,20 +225,20 @@ fn process_one_so(
         stage_notes.push(("qimei_analyze".into(), qr.to_string_lossy().into_owned()));
     }
 
-    if name == "libtersafe.so" {
-        let (pool_opt, decs) = find_all_decryptors(&elf);
-        if let Some(pool_base) = pool_opt {
-            let (refs, _wrappers) = scan_and_decrypt_all(&elf, pool_base, &decs);
+    let (ace_pool_opt, ace_decs) = find_all_decryptors(&elf);
+    if let Some(pool_base) = ace_pool_opt {
+        if !ace_decs.is_empty() {
+            let (refs, _wrappers) = scan_and_decrypt_all(&elf, pool_base, &ace_decs);
             let ok = refs.iter().filter(|r| r.checksum_ok).count();
             let s_txt = out_dir.join(format!("{}_decrypted_strings.txt", stem));
-            let mut buf = format!("# {} Decrypted Strings (pool=0x{:08x}, decryptors={})\n\n", name, pool_base, decs.len());
+            let mut buf = format!("# {} Decrypted Strings (pool=0x{:08x}, decryptors={})\n\n", name, pool_base, ace_decs.len());
             for r in &refs {
                 buf.push_str(&format!("0x{:08x} [id={:5} ok={}] {:?}\n", r.call_va, r.str_id, if r.checksum_ok { "Y" } else { "N" }, r.text));
             }
             let _ = fs::write(&s_txt, buf);
             stage_notes.push((
                 "decrypt_strings".into(),
-                format!("pool=0x{:08x}, resolved={}, ok={}", pool_base, refs.len(), ok),
+                format!("pool=0x{:08x}, decryptors={}, resolved={}, ok={}", pool_base, ace_decs.len(), refs.len(), ok),
             ));
         }
     }
@@ -234,34 +264,100 @@ fn process_one_so(
         }
     }
 
-    // ── Stage 1B: Automatic detection function scan ──
-    let det_rep = scan_detection_functions(&elf, &name, &DetectOptions::default());
-    let detection_funcs = det_rep.functions.len();
-    if detection_funcs > 0 {
-        let det_md = out_dir.join(format!("{}_detection_report.md", stem));
-        let _ = fs::write(&det_md, render_detect_markdown(&det_rep));
+    // ── Stage 1A-Themis: TapTap/XD Themis string pool & embedded DEX extraction ──
+    let themis_strs = crate::themis::decrypt_themis_strings(&elf);
+    let themis_dexes = crate::themis::find_embedded_dex_payloads(&elf);
+    if !themis_strs.is_empty() || !themis_dexes.is_empty() {
+        let th_md = out_dir.join(format!("{}_themis_strings.md", stem));
+        let _ = fs::write(&th_md, crate::themis::format_themis_report(&name, &themis_strs, &themis_dexes));
+        for (di, dx) in themis_dexes.iter().enumerate() {
+            let dex_out = out_dir.join(format!("{}_embedded_{}.dex", stem, di));
+            let _ = fs::write(&dex_out, &elf.data[dx.file_offset..dx.file_offset + dx.size]);
+        }
         stage_notes.push((
-            "detect_scan".into(),
-            format!("matched={}, src={}", detection_funcs, det_rep.string_source),
+            "themis_recover".into(),
+            format!("strings={}, embedded_dex={}", themis_strs.len(), themis_dexes.len()),
         ));
     }
 
-    // ── Stage 2: Unicorn dynamic introspection (+ mmap/JIT snapshot & thread vtable resolution) ──
-    let is_deep = name == "libtersafe.so";
+    // ── Stage 1B-ObjVM: Pure-static ObjVM archive extraction, __ff_<id> mapping & native ARM64 ELF rebuild ──
+    let objvm_sub = out_dir.join(format!("{}_objvm_static", stem));
+    if let Ok(ov_rep) = unpack_and_rebuild_objvm_static(&elf, &objvm_sub, &stem) {
+        if !ov_rep.rebuilt.is_empty() {
+            let summary = ov_rep
+                .rebuilt
+                .iter()
+                .map(|r| format!("{}({}fn/{}insn)", r.rebuilt_so_name, r.internal_funcs, r.total_insns))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let total_ff: usize = ov_rep.host_ff_tables.iter().map(|t| t.entries.len()).sum();
+            println!(
+                "  ObjVM Static: rebuilt {} native SO(s) [{}], host_ff_bindings={}, xmls={}",
+                ov_rep.rebuilt.len(),
+                summary,
+                total_ff,
+                ov_rep.decrypted_xmls.len()
+            );
+            stage_notes.push((
+                "objvm_static_rebuild".into(),
+                format!("modules=[{}], host_ff={}, xmls={}", summary, total_ff, ov_rep.decrypted_xmls.len()),
+            ));
+        } else {
+            let _ = fs::remove_dir_all(&objvm_sub);
+        }
+    }
+
+    // ── Stage 2: Unicorn dynamic introspection (+ .init_array `.datadiv_decode`, mmap/JIT snapshot, self-unpack & thread vtable resolution) ──
+    let is_deep = name.starts_with("libtersafe") || !ace_decs.is_empty() || elf.dt_init.is_some() || !themis_strs.is_empty();
     let base_emu = match introspect_bytes_ext(&raw, is_deep, "com.example.app", None, &[], false, is_deep, is_deep, unicorn_lib) {
         Ok(r) => {
             let total_jni: usize = r.registered_natives.iter().map(|t| t.entries.len()).sum();
             println!(
-                "  Unicorn: onload_ret={} reg_tables={} total_jni={} mmap_dumps={}",
+                "  Unicorn: onload_ret={} reg_tables={} total_jni={} init_strs={} mmap_dumps={} unpacked_diff={}B",
                 r.onload_ret.map(|v| format!("0x{:x}", v)).unwrap_or_else(|| "None".into()),
                 r.registered_natives.len(),
                 total_jni,
-                r.mmap_dumps.len()
+                r.init_decrypted_strings.len(),
+                r.mmap_dumps.len(),
+                r.unpacked_changed_bytes
             );
-            if !r.mmap_dumps.is_empty() {
+            if !r.init_decrypted_strings.is_empty() {
+                let init_md = out_dir.join(format!("{}_init_decrypted_strings.md", stem));
+                let mut ibuf = format!(
+                    "# `{}` `.init_array` 动态解密 `.data`/`.bss` 字符串清单\n\n- 动态解密字符串数：**{}**\n- 全局指针槽引用数：**{}**\n\n| # | VA | 明文内容 |\n|---:|---|---|\n",
+                    name,
+                    r.init_decrypted_strings.len(),
+                    r.init_string_ptrs.len()
+                );
+                for (idx, (sva, stxt)) in r.init_decrypted_strings.iter().enumerate() {
+                    ibuf.push_str(&format!(
+                        "| {} | `0x{:08x}` | `{}` |\n",
+                        idx + 1,
+                        sva,
+                        stxt.replace('`', "'").replace('|', "\\|")
+                    ));
+                }
+                let _ = fs::write(&init_md, ibuf);
+                stage_notes.push((
+                    "unicorn_init_strings".into(),
+                    format!("strings={}, ptr_slots={}", r.init_decrypted_strings.len(), r.init_string_ptrs.len()),
+                ));
+            }
+            if let Some(ref unpacked_bytes) = r.unpacked_elf {
+                let up_path = cache_dir.join(format!("{}_unpacked.so", stem));
+                let _ = fs::write(&up_path, unpacked_bytes);
+                stage_notes.push((
+                    "self_unpacked".into(),
+                    format!("changed={} B -> {}", r.unpacked_changed_bytes, up_path.display()),
+                ));
+            }
+            if !r.mmap_dumps.is_empty() || !r.objvm_containers.is_empty() {
                 let jit_dir = out_dir.join(format!("{}_jit_dumps", stem));
                 if let Ok(nd) = save_mmap_dumps(&r, &jit_dir, &stem) {
-                    stage_notes.push(("mmap_jit_dumps".into(), format!("{} regions -> {}", nd, jit_dir.display())));
+                    stage_notes.push((
+                        "mmap_jit_dumps".into(),
+                        format!("{} regions, {} objvm containers -> {}", nd, r.objvm_containers.len(), jit_dir.display()),
+                    ));
                 }
             }
             Some(r)
@@ -271,6 +367,23 @@ fn process_one_so(
             None
         }
     };
+
+    // ── Stage 2B: Automatic detection function scan (enriched with Unicorn `.init_array` strings!) ──
+    let mut det_opts = DetectOptions::default();
+    if let Some(ref b) = base_emu {
+        det_opts.extra_va_strings = b.init_decrypted_strings.clone();
+        det_opts.extra_ptr_strings = b.init_string_ptrs.clone();
+    }
+    let det_rep = scan_detection_functions(&elf, &name, &det_opts);
+    let detection_funcs = det_rep.functions.len();
+    if detection_funcs > 0 {
+        let det_md = out_dir.join(format!("{}_detection_report.md", stem));
+        let _ = fs::write(&det_md, render_detect_markdown(&det_rep));
+        stage_notes.push((
+            "detect_scan".into(),
+            format!("matched={}, src={}", detection_funcs, det_rep.string_source),
+        ));
+    }
 
     // ── Stage 3: Auto-gated binary patching (in-memory!) ──
     let mut ind_resolved = 0usize;
@@ -287,8 +400,8 @@ fn process_one_so(
     if !skip_patch {
         let mut buf = raw.clone();
 
-        // 3A: Indirect branch recovery (BINOBF + JPT + Multi-way switch)
-        if br_total > 0 {
+        // 3A: Indirect branch & MBA call recovery (BINOBF + JPT + Themis + Multi-way switch)
+        if br_total > 0 || vm_st.total_blr > 0 {
             let sol = solve_binobf_and_jpt(&elf);
             ind_resolved = sol.resolved.len();
             ind_patched = apply_indirect_patches(&elf, &sol, &mut buf);
@@ -402,6 +515,13 @@ fn process_one_so(
                     rva, i, rva
                 ));
             }
+        }
+        if !b.init_decrypted_strings.is_empty() {
+            py.push_str("\n# 2B. Unicorn .init_array decrypted .data/.bss strings\nimport ida_bytes\nINIT_STRS = [\n");
+            for (sva, stxt) in b.init_decrypted_strings.iter().take(400) {
+                py.push_str(&format!("    (0x{:08x}, \"{}\"),\n", sva, json_escape(stxt)));
+            }
+            py.push_str("]\nfor sva, stxt in INIT_STRS:\n    idc.set_cmt(sva, f'INIT_DEC: {stxt}', 1)\n    raw_b = stxt.encode('utf-8', 'ignore') + b'\\x00'\n    if ida_bytes.is_loaded(sva):\n        ida_bytes.patch_bytes(sva, raw_b)\n        ida_bytes.create_strlit(sva, len(raw_b), 0)\n");
         }
     }
     if !det_rep.functions.is_empty() {

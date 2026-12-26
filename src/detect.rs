@@ -34,6 +34,8 @@ pub struct DetectOptions {
     pub tprt_pool: Option<u64>,
     pub tprt_table: Option<u64>,
     pub qimei_pool: Option<u64>,
+    pub extra_va_strings: BTreeMap<u64, String>,
+    pub extra_ptr_strings: BTreeMap<u64, String>,
 }
 
 impl Default for DetectOptions {
@@ -43,6 +45,8 @@ impl Default for DetectOptions {
             tprt_pool: None,
             tprt_table: None,
             qimei_pool: None,
+            extra_va_strings: BTreeMap::new(),
+            extra_ptr_strings: BTreeMap::new(),
         }
     }
 }
@@ -796,18 +800,24 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
         }
     }
 
-    // Always supplement with `.data` single-byte XOR loop solver and `.rodata`/`.data` ADRP+ADD refs
-    let xor_data = decrypt_simple_data_xor_loops(elf);
+    // Always supplement with `.data` single-byte XOR loop solver, Themis pool, Unicorn `.init_array` strings, and `.rodata`/`.data` refs
+    let mut xor_data = decrypt_simple_data_xor_loops(elf);
+    let themis_map = crate::themis::decrypt_themis_strings(elf);
+    let themis_count = themis_map.len();
+    for (va, item) in themis_map {
+        xor_data.entry(va).or_insert(item.text);
+    }
+    let init_dyn_count = opts.extra_va_strings.len();
+    for (va, txt) in &opts.extra_va_strings {
+        xor_data.entry(*va).or_insert_with(|| txt.clone());
+    }
     let xor_data_strings = xor_data.len();
 
     let mut func_plts: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     let mut callers_map: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut callees_map: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
 
-    if let Some(text) = elf.section(".text") {
-        let t_off = text.sh_offset as usize;
-        let t_va = text.sh_addr;
-        let t_sz = text.sh_size as usize;
+    for (t_va, t_off, t_sz) in elf.exec_ranges() {
         let mut pages = [None::<u64>; 32];
         let mut p = 0usize;
         while p + 4 <= t_sz && t_off + p + 4 <= elf.data.len() {
@@ -825,6 +835,10 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                         let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
                         func_strings.entry(fva).or_default().push(xs.clone());
                         mapped_str_refs += 1;
+                    } else if let Some(ps) = opts.extra_ptr_strings.get(&va) {
+                        let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
+                        func_strings.entry(fva).or_default().push(ps.clone());
+                        mapped_str_refs += 1;
                     } else if let Some(s) = elf.va_to_offset(va).and_then(|_| {
                         let c = elf.read_cstr_va(va);
                         if c.len() >= 4 && c.len() <= 160 && c.bytes().all(|b| (0x20..0x7F).contains(&b)) {
@@ -835,6 +849,28 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                     }) {
                         let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
                         func_strings.entry(fva).or_default().push(s);
+                    }
+                    if rd == rn {
+                        pages[rn] = None;
+                    }
+                }
+            } else if (w & 0xFFC0_0000) == 0xF940_0000 {
+                // LDR Xd, [Xn, #uimm*8] — resolve `.bss`/`.data` global `const char*` string pointers!
+                let rn = ((w >> 5) & 0x1F) as usize;
+                let rd = (w & 0x1F) as usize;
+                if let Some(page) = pages[rn] {
+                    let slot_va = page + ((((w >> 10) & 0xFFF) as u64) * 8);
+                    if let Some(ps) = opts.extra_ptr_strings.get(&slot_va) {
+                        let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
+                        func_strings.entry(fva).or_default().push(ps.clone());
+                        mapped_str_refs += 1;
+                    } else if elf.va_to_offset(slot_va).is_some() || elf.rela_relative.contains_key(&slot_va) {
+                        let tva = elf.read_ptr_resolved(slot_va);
+                        if let Some(xs) = xor_data.get(&tva) {
+                            let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
+                            func_strings.entry(fva).or_default().push(xs.clone());
+                            mapped_str_refs += 1;
+                        }
                     }
                     if rd == rn {
                         pages[rn] = None;
@@ -859,7 +895,15 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
         }
     }
 
-    if xor_data_strings > 0 && string_source == "rodata_plaintext" {
+    if init_dyn_count > 0 && string_source == "rodata_plaintext" {
+        string_source = format!(
+            "unicorn_init_datadiv({} strings, {} ptrs)",
+            init_dyn_count,
+            opts.extra_ptr_strings.len()
+        );
+    } else if themis_count > 0 && string_source == "rodata_plaintext" {
+        string_source = format!("themis_cipher_pool({} strings)", themis_count);
+    } else if xor_data_strings > 0 && string_source == "rodata_plaintext" {
         string_source = format!("data_xor_loops({} strings)", xor_data_strings);
     }
 

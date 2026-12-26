@@ -128,15 +128,15 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
         let w2 = r_u32(&elf.data, off + 8);
         let w3 = r_u32(&elf.data, off + 12);
         let w4 = r_u32(&elf.data, off + 16);
-        if w0 == 0xa9be_7bfd
-            && w1 == 0xa901_4ff4
-            && w2 == 0x9100_03fd
-            && w3 == 0x2a00_03f4
-            && (w4 & 0xFC00_0000) == 0x9400_0000
-        {
+        let pro_a = w0 == 0xa9be_7bfd && w1 == 0xa901_4ff4 && w2 == 0x9100_03fd;
+        let pro_b = w0 == 0xa9be_4ff4 && w1 == 0xa901_7bfd && w2 == 0x9100_43fd;
+        if (pro_a || pro_b) && w3 == 0x2a00_03f4 && (w4 & 0xFC00_0000) == 0x9400_0000 {
             let mut mov_consts: [Option<u32>; 32] = [None; 32];
-            for k in (0x20..0x78).step_by(4) {
+            for k in (0x20..0x98).step_by(4) {
                 let ins = r_u32(&elf.data, off + k);
+                if (ins & 0xFF00_001F) == 0x5400_0001 && ((ins >> 23) & 1) == 1 {
+                    break;
+                }
                 if (ins & 0xFFE0_0000) == 0x5280_0000 {
                     let rd = (ins & 31) as usize;
                     mov_consts[rd] = Some((ins >> 5) & 0xFFFF);
@@ -145,7 +145,7 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
 
             let mut c_xor: Option<u8> = None;
             let mut c_add: Option<i16> = None;
-            for k in (0x70..0xC0).step_by(4) {
+            for k in (0x50..0xC0).step_by(4) {
                 let ins = r_u32(&elf.data, off + k);
                 if (ins & 0xFFC0_0000) == 0x5200_0000 && ((ins >> 5) & 31) == (ins & 31) {
                     if let Some(v) = decode_bitmask_32((ins >> 22) & 1, (ins >> 16) & 0x3F, (ins >> 10) & 0x3F) {
@@ -154,20 +154,28 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
                         }
                     }
                 } else if (ins & 0xFFE0_FC00) == 0x4A00_0000 {
+                    let rd = (ins & 31) as usize;
                     let rm = ((ins >> 16) & 31) as usize;
-                    if let Some(v) = mov_consts[rm] {
-                        if v < 0x100 {
-                            c_xor = Some(v as u8);
+                    if rm != rd {
+                        if let Some(v) = mov_consts[rm] {
+                            if v < 0x100 {
+                                c_xor = Some(v as u8);
+                            }
                         }
                     }
-                } else if (ins & 0xFF80_0000) == 0x1100_0000 && ((ins >> 5) & 31) == (ins & 31) {
+                } else if (ins & 0xFF80_0000) == 0x1100_0000 {
+                    let rd = ins & 31;
+                    let rn = (ins >> 5) & 31;
                     let imm = ((ins >> 10) & 0xFFF) as i16;
-                    if k >= 0x80 && imm <= 0xFF {
+                    // Exclude loop index / ptr increments (x14, x15, x10, x11, x8)
+                    if k >= 0x74 && imm <= 0xFF && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8)) {
                         c_add = Some(imm);
                     }
-                } else if (ins & 0xFF80_0000) == 0x5100_0000 && ((ins >> 5) & 31) == (ins & 31) {
+                } else if (ins & 0xFF80_0000) == 0x5100_0000 {
+                    let rd = ins & 31;
+                    let rn = (ins >> 5) & 31;
                     let imm = ((ins >> 10) & 0xFFF) as i16;
-                    if k >= 0x80 && imm <= 0xFF {
+                    if k >= 0x74 && imm <= 0xFF && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8)) {
                         c_add = Some(-imm);
                     }
                 }

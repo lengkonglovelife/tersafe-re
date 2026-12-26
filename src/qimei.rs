@@ -190,45 +190,38 @@ fn decode_mov_x8_imm(insn: u32) -> Option<u32> {
 
 pub fn scan_direct_syscalls(elf: &Elf64) -> Vec<SyscallHit> {
     let mut hits = Vec::new();
-    let Some(text) = elf.section(".text") else {
-        return hits;
-    };
-    let off = text.sh_offset as usize;
-    let sz = text.sh_size as usize;
-    let mut p = 0usize;
-    while p + 4 <= sz && off + p + 4 <= elf.data.len() {
-        let insn = r_u32(&elf.data, off + p);
-        if (insn & 0xFFE0_001F) == 0xD400_0001 {
-            let va = text.sh_addr + p as u64;
-            let mut nr = None;
-            for b in 1..=6usize {
-                if p >= b * 4 {
-                    if let Some(v) = decode_mov_x8_imm(r_u32(&elf.data, off + p - b * 4)) {
-                        nr = Some(v);
-                        break;
+    for (base_va, off, sz) in elf.exec_ranges() {
+        let mut p = 0usize;
+        while p + 4 <= sz && off + p + 4 <= elf.data.len() {
+            let insn = r_u32(&elf.data, off + p);
+            if (insn & 0xFFE0_001F) == 0xD400_0001 {
+                let va = base_va + p as u64;
+                let mut nr = None;
+                for b in 1..=6usize {
+                    if p >= b * 4 {
+                        if let Some(v) = decode_mov_x8_imm(r_u32(&elf.data, off + p - b * 4)) {
+                            nr = Some(v);
+                            break;
+                        }
                     }
                 }
+                let n = nr.unwrap_or(u32::MAX);
+                let fva = elf.find_func_by_va(va).map(|f| f.start).unwrap_or(va);
+                hits.push(SyscallHit {
+                    insn_va: va,
+                    func_va: fva,
+                    nr: n,
+                    sys_name: arm64_syscall_name(n),
+                });
             }
-            let n = nr.unwrap_or(u32::MAX);
-            let fva = elf.find_func_by_va(va).map(|f| f.start).unwrap_or(va);
-            hits.push(SyscallHit {
-                insn_va: va,
-                func_va: fva,
-                nr: n,
-                sys_name: arm64_syscall_name(n),
-            });
+            p += 4;
         }
-        p += 4;
     }
     hits
 }
 
 fn is_text_va(elf: &Elf64, va: u64) -> bool {
-    if let Some(text) = elf.section(".text") {
-        va >= text.sh_addr && va < text.sh_addr + text.sh_size
-    } else {
-        false
-    }
+    elf.is_exec_va(va)
 }
 
 fn try_extract_jni_table_stride(elf: &Elf64, table_va: u64, stride: u64) -> Vec<JniMethodEntry> {

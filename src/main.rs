@@ -8,11 +8,15 @@ mod elf;
 mod emu;
 mod inflate;
 mod mutivmp_lift;
+mod objvm;
 mod pipeline;
 mod qimei;
+mod qjbc;
 mod secsdk;
 mod strings;
+mod themis;
 mod tp_assets;
+mod tp_unpack;
 mod tprt_strings;
 mod unicorn_ffi;
 mod vm_lift;
@@ -25,8 +29,10 @@ use devirt::{devirt_single_func, find_plt_targets, profile_func, scan_vm_and_cff
 use elf::{bind_str, shannon_entropy, type_str, Elf64, Symbol};
 use emu::{run_emu_check, run_emu_cli};
 use mutivmp_lift::run_secsdk_unpack;
+use objvm::run_objvm_unpack_cli;
 use pipeline::run_auto_recover;
 use qimei::{run_qimei_analyze, scan_direct_syscalls};
+use qjbc::run_qjbc_decompile_cli;
 use secsdk::run_secsdk_vmp;
 use std::collections::BTreeMap;
 use std::env;
@@ -34,7 +40,9 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use strings::{find_all_decryptors, scan_and_decrypt_all, DecryptedRef};
+use themis::run_themis_strings;
 use tp_assets::run_tp_assets;
+use tp_unpack::run_tp_unpack_cli;
 use tprt_strings::{
     auto_locate_tprt_pool, run_tprt_strings, DEFAULT_CACHE_VA, DEFAULT_DISP_VA, DEFAULT_POOL_VA,
     DEFAULT_TABLE_VA,
@@ -156,9 +164,11 @@ fn print_usage() {
     eprintln!("  tersafe-re scan-vm <elf>");
     eprintln!("  tersafe-re decrypt-strings <elf> [--out <txt>]");
     eprintln!("  tersafe-re tprt-strings <so> [--out <txt>] [--disp <va>] [--pool <va>] [--cache <va>] [--table <va>]");
+    eprintln!("  tersafe-re themis-strings <so> [--out <md>]");
     eprintln!("  tersafe-re vm-funcs <elf> [--named-only] [--out <md>]");
     eprintln!("  tersafe-re vm-lift [--tprt <so>] [--tprt-table <va>] [--tprt-pfn <va>] [--secsdk <so>] [--secsdk-table <va>] [--secsdk-dat <dat>] [--out <txt>]");
     eprintln!("  tersafe-re secsdk-unpack <dat|apk_or_assets_dir> --out-dir <dir>");
+    eprintln!("  tersafe-re objvm-unpack <libtersafe.so> --out-dir <dir>");
     eprintln!("  tersafe-re tp-assets <assets_or_apk_dir> [--apk-dir <dir>] [--out <md>]");
     eprintln!("  tersafe-re devirt <elf> --va <addr> [--out <txt>]");
     eprintln!("  tersafe-re deflatten <elf> --va <addr> [--out <txt>] [--dot <file.dot>]");
@@ -171,6 +181,9 @@ fn print_usage() {
     eprintln!("  tersafe-re detect-scan <elf> [--out-md <md>] [--out-ida <py>] [--out-json <json>]");
     eprintln!("                         [--tprt-disp <va>] [--tprt-pool <va>] [--tprt-table <va>] [--qimei-pool <va>]");
     eprintln!("  tersafe-re jpt-recover <elf> [--out <md>] [--ida <py>] [--patch-out <so>]");
+    eprintln!("  tersafe-re objvm-unpack <so> --out-dir <dir>");
+    eprintln!("  tersafe-re tp-unpack <so|apk_dir> --out-dir <dir> [--pak-obb <main.obb.png>] [--aes-key <64hex>] [--skip-large-mb <mb>] [--out <report.md>]");
+    eprintln!("  tersafe-re qjbc-decompile <qjbc_file|dir> --out-dir <dir> [--emit-asm] [--out <report.md>]");
     eprintln!("\nDynamic Unicorn FFI & Pipeline Commands:");
     eprintln!("  tersafe-re emu-check [--unicorn-lib <path>]");
     eprintln!("  tersafe-re emu <so> [--deep] [--pkg <name>] [--assets-dir <dir>] [--dump-jit <dir>] [--run-threads] [--watch <start:end>] [--unicorn-lib <path>]");
@@ -246,6 +259,17 @@ fn main() {
             run_secsdk_unpack(target, &out_dir);
             return;
         }
+        "objvm-unpack" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let target = &args[2];
+            let out_dir =
+                opt_value(&args, "--out-dir").expect("objvm-unpack requires --out-dir <dir>");
+            run_objvm_unpack_cli(target, &out_dir);
+            return;
+        }
         "tp-assets" => {
             if args.len() < 3 {
                 print_usage();
@@ -255,6 +279,42 @@ fn main() {
             let apk_dir = opt_value(&args, "--apk-dir");
             let out = opt_value(&args, "--out");
             run_tp_assets(target, apk_dir.as_deref(), out.as_deref());
+            return;
+        }
+        "tp-unpack" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let target = &args[2];
+            let out_dir =
+                opt_value(&args, "--out-dir").expect("tp-unpack requires --out-dir <dir>");
+            let pak_obb = opt_value(&args, "--pak-obb");
+            let aes_key = opt_value(&args, "--aes-key");
+            let skip_large = opt_value(&args, "--skip-large-mb")
+                .and_then(|s| s.parse::<u64>().ok());
+            let rep_out = opt_value(&args, "--out");
+            run_tp_unpack_cli(
+                target,
+                &out_dir,
+                pak_obb.as_deref(),
+                aes_key.as_deref(),
+                skip_large,
+                rep_out.as_deref(),
+            );
+            return;
+        }
+        "qjbc-decompile" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let target = &args[2];
+            let out_dir =
+                opt_value(&args, "--out-dir").expect("qjbc-decompile requires --out-dir <dir>");
+            let emit_asm = has_flag(&args, "--emit-asm");
+            let rep_out = opt_value(&args, "--out");
+            run_qjbc_decompile_cli(target, &out_dir, emit_asm, rep_out.as_deref());
             return;
         }
         "auto-recover" => {
@@ -418,7 +478,10 @@ fn main() {
         "decrypt-strings" => {
             let out_file = opt_value(&args, "--out");
             let (pool_opt, decs) = find_all_decryptors(&elf);
-            let pool_base = pool_opt.expect("could not locate encrypted string pool base");
+            let Some(pool_base) = pool_opt else {
+                eprintln!("No ACE 100-decryptor string pool detected in {}", elf_path);
+                return;
+            };
             let (refs, wrappers) = scan_and_decrypt_all(&elf, pool_base, &decs);
             let passed = refs.iter().filter(|r| r.checksum_ok).count();
             let mut uniq: BTreeMap<(u64, u32), &str> = BTreeMap::new();
@@ -794,6 +857,11 @@ fn main() {
             let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();
             run_tprt_strings(&elf, &fname, disp, pool, cache, table, out.as_deref());
         }
+        "themis-strings" => {
+            let out = opt_value(&args, "--out");
+            let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();
+            run_themis_strings(&elf, &fname, out.as_deref());
+        }
         "deflat-patch" => {
             let out = opt_value(&args, "--out").expect("deflat-patch requires --out <patched.so>");
             let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();
@@ -805,6 +873,7 @@ fn main() {
                 tprt_pool: opt_value(&args, "--tprt-pool").map(|s| parse_va_arg(&s)),
                 tprt_table: opt_value(&args, "--tprt-table").map(|s| parse_va_arg(&s)),
                 qimei_pool: opt_value(&args, "--qimei-pool").map(|s| parse_va_arg(&s)),
+                ..DetectOptions::default()
             };
             let out_md = opt_value(&args, "--out-md");
             let out_ida = opt_value(&args, "--out-ida");
