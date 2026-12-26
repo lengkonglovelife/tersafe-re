@@ -1,8 +1,8 @@
 [package]
 name = "tersafe-re"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Pure-Rust zero-crate ARM64 ELF analyzer, devirtualizer, deobfuscator, security detection scanner, Unicorn FFI emulator & auto-recovery pipeline"
+description = "Pure-Rust zero-crate ARM64 ELF analyzer, devirtualizer, deobfuscator, security detection scanner, TP/mUTiVmP asset unpacker, Unicorn FFI emulator & auto-recovery pipeline"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/your-org/tersafe-re"
