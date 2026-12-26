@@ -4,16 +4,17 @@
 //!   Stage 3: Auto-gated binary patching (BINOBF/JPT + opaque predicates + per-function CFF gate)
 //!   Stage 4: JSON manifest, Markdown summary, and IDAPython apply scripts
 
-use crate::binobf::{apply_indirect_patches, scan_binobf, solve_binobf_and_jpt};
+use crate::binobf::{apply_indirect_patches, emit_ida_switch_info_py, scan_binobf, solve_binobf_and_jpt, SwitchTableInfo};
 use crate::deflat_patch::{apply_cff_patches, collect_cff_patches, fold_opaque_predicates};
+use crate::detect::{render_detect_markdown, scan_detection_functions, DetectOptions};
 use crate::devirt::{find_plt_targets, profile_func, scan_vm_and_cff};
 use crate::elf::{bind_str, type_str, Elf64};
-use crate::emu::{introspect_bytes, EmuIntrospection, RegisteredTable};
+use crate::emu::{introspect_bytes, introspect_bytes_ext, save_mmap_dumps, EmuIntrospection, RegisteredTable};
 use crate::qimei::{run_qimei_analyze, scan_direct_syscalls};
 use crate::strings::{find_all_decryptors, scan_and_decrypt_all};
 use crate::tprt_strings::{
-    decrypt_tprt_pool, format_tprt_strings_report, DEFAULT_CACHE_VA, DEFAULT_DISP_VA,
-    DEFAULT_POOL_VA, DEFAULT_TABLE_VA,
+    auto_locate_tprt_pool, decrypt_tprt_pool, format_tprt_strings_report, DEFAULT_CACHE_VA,
+    DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_TABLE_VA,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -135,6 +136,7 @@ struct PipelineRecord {
     cff_funcs_kept: usize,
     cff_patches_kept: usize,
     cff_funcs_skipped: usize,
+    detection_funcs: usize,
     gate_status: String,
     patched_so: Option<String>,
     ida_script: String,
@@ -211,36 +213,57 @@ fn process_one_so(
         }
     }
 
-    if name == "libtprt.so" {
-        if let Ok(tres) = decrypt_tprt_pool(&elf, DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_TABLE_VA) {
+    if name == "libtprt.so" || auto_locate_tprt_pool(&elf).is_some() {
+        let (disp_va, pool_va, cache_va, table_va) = auto_locate_tprt_pool(&elf)
+            .unwrap_or((DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_CACHE_VA, DEFAULT_TABLE_VA));
+        if let Ok(tres) = decrypt_tprt_pool(&elf, disp_va, pool_va, table_va) {
             let t_txt = out_dir.join(format!("{}_decrypted_strings.txt", stem));
             let report = format_tprt_strings_report(
                 &name,
-                DEFAULT_DISP_VA,
-                DEFAULT_POOL_VA,
-                DEFAULT_CACHE_VA,
-                DEFAULT_TABLE_VA,
+                disp_va,
+                pool_va,
+                cache_va,
+                table_va,
                 &tres,
             );
             let _ = fs::write(&t_txt, report);
             stage_notes.push((
                 "tprt_strings".into(),
-                format!("static={}/{}, total_unique={}", tres.static_ok, tres.unique_static_ids, tres.entries.len()),
+                format!("disp=0x{:08x}, static={}/{}, total_unique={}", disp_va, tres.static_ok, tres.unique_static_ids, tres.entries.len()),
             ));
         }
     }
 
-    // ── Stage 2: Unicorn dynamic introspection ──
+    // ── Stage 1B: Automatic detection function scan ──
+    let det_rep = scan_detection_functions(&elf, &name, &DetectOptions::default());
+    let detection_funcs = det_rep.functions.len();
+    if detection_funcs > 0 {
+        let det_md = out_dir.join(format!("{}_detection_report.md", stem));
+        let _ = fs::write(&det_md, render_detect_markdown(&det_rep));
+        stage_notes.push((
+            "detect_scan".into(),
+            format!("matched={}, src={}", detection_funcs, det_rep.string_source),
+        ));
+    }
+
+    // ── Stage 2: Unicorn dynamic introspection (+ mmap/JIT snapshot & thread vtable resolution) ──
     let is_deep = name == "libtersafe.so";
-    let base_emu = match introspect_bytes(&raw, is_deep, "com.example.app", None, &[], false, unicorn_lib) {
+    let base_emu = match introspect_bytes_ext(&raw, is_deep, "com.example.app", None, &[], false, is_deep, is_deep, unicorn_lib) {
         Ok(r) => {
             let total_jni: usize = r.registered_natives.iter().map(|t| t.entries.len()).sum();
             println!(
-                "  Unicorn: onload_ret={} reg_tables={} total_jni={}",
+                "  Unicorn: onload_ret={} reg_tables={} total_jni={} mmap_dumps={}",
                 r.onload_ret.map(|v| format!("0x{:x}", v)).unwrap_or_else(|| "None".into()),
                 r.registered_natives.len(),
-                total_jni
+                total_jni,
+                r.mmap_dumps.len()
             );
+            if !r.mmap_dumps.is_empty() {
+                let jit_dir = out_dir.join(format!("{}_jit_dumps", stem));
+                if let Ok(nd) = save_mmap_dumps(&r, &jit_dir, &stem) {
+                    stage_notes.push(("mmap_jit_dumps".into(), format!("{} regions -> {}", nd, jit_dir.display())));
+                }
+            }
             Some(r)
         }
         Err(e) => {
@@ -253,6 +276,7 @@ fn process_one_so(
     let mut ind_resolved = 0usize;
     let mut ind_patched = 0usize;
     let mut resolved_edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut switch_tables: Vec<SwitchTableInfo> = Vec::new();
     let mut opaque_folded = 0usize;
     let mut cff_funcs_kept = 0usize;
     let mut cff_patches_kept = 0usize;
@@ -263,18 +287,19 @@ fn process_one_so(
     if !skip_patch {
         let mut buf = raw.clone();
 
-        // 3A: Indirect branch recovery (BINOBF + JPT)
-        if br_total >= 100 {
+        // 3A: Indirect branch recovery (BINOBF + JPT + Multi-way switch)
+        if br_total > 0 {
             let sol = solve_binobf_and_jpt(&elf);
             ind_resolved = sol.resolved.len();
             ind_patched = apply_indirect_patches(&elf, &sol, &mut buf);
             resolved_edges = sol.resolved;
+            switch_tables = sol.switch_tables;
         }
 
         // 3B: OLLVM BCF opaque predicate folding
         opaque_folded = fold_opaque_predicates(&elf, &mut buf);
 
-        // 3C: Per-function Unicorn-gated CFF deflattening
+        // 3C: Per-function Unicorn-gated CFF deflattening (with automatic uncond-only fallback!)
         let folded_snapshot = buf.clone();
         let cff_funcs = collect_cff_patches(&elf, &folded_snapshot);
         for fp in cff_funcs {
@@ -291,6 +316,24 @@ fn process_one_so(
                 buf = trial;
                 cff_funcs_kept += 1;
                 cff_patches_kept += fp.patches.len();
+            } else if !fp.uncond_only_patches.is_empty() && fp.uncond_only_patches.len() < fp.patches.len() {
+                // Safe fallback: apply only unconditional `B disp_root` redirects without overwriting CSEL registers
+                let mut trial_u = buf.clone();
+                apply_cff_patches(&elf, &fp.uncond_only_patches, &mut trial_u);
+                let ok_u = match &base_emu {
+                    Some(b) => match introspect_bytes(&trial_u, is_deep, "com.example.app", None, &[], false, unicorn_lib) {
+                        Ok(cand) => gate_ok(b, &cand),
+                        Err(_) => false,
+                    },
+                    None => true,
+                };
+                if ok_u {
+                    buf = trial_u;
+                    cff_funcs_kept += 1;
+                    cff_patches_kept += fp.uncond_only_patches.len();
+                } else {
+                    cff_funcs_skipped += 1;
+                }
             } else {
                 cff_funcs_skipped += 1;
             }
@@ -350,6 +393,29 @@ fn process_one_so(
         py.push_str(&format!("    0x{:08x}: [{}],\n", br, ts));
     }
     py.push_str("}\nfor br, tgts in EDGES.items():\n    idc.set_cmt(br, 'IND_BR -> ' + ', '.join(f'0x{t:08x}' for t in tgts), 0)\n    for t in tgts:\n        ida_xref.add_cref(br, t, ida_xref.fl_JN | ida_xref.XREF_USER)\n");
+    py.push_str(&emit_ida_switch_info_py(&switch_tables));
+    if let Some(ref b) = base_emu {
+        for (i, td) in b.thread_details.iter().enumerate() {
+            if let Some(rva) = td.run_fn_va {
+                py.push_str(&format!(
+                    "ida_name.set_name(0x{:08x}, \"tersafe_runtime_thread_run_{}_{:x}\", ida_name.SN_NOWARN | ida_name.SN_FORCE)\n",
+                    rva, i, rva
+                ));
+            }
+        }
+    }
+    if !det_rep.functions.is_empty() {
+        py.push_str("\n# 3. Auto-detected security / anti-cheat functions\nimport ida_funcs\nDETECTIONS = [\n");
+        for df in det_rep.functions.iter().take(250) {
+            let cats = df.categories.join(" | ");
+            let rename_flag = if df.export_name.is_empty() { "True" } else { "False" };
+            py.push_str(&format!(
+                "    (0x{:08x}, \"{}\", {}, \"[DETECTION: {}]\"),\n",
+                df.va, df.suggested_name, rename_flag, cats
+            ));
+        }
+        py.push_str("]\nfor ea, dname, do_rename, dcmt in DETECTIONS:\n    if not ida_funcs.get_func(ea):\n        ida_funcs.add_func(ea)\n    if do_rename:\n        ida_name.set_name(ea, dname, ida_name.SN_NOWARN | ida_name.SN_FORCE)\n    idc.set_func_cmt(ea, dcmt, 1)\n");
+    }
     py.push_str(&format!("print('Applied all auto-recovered names & xrefs for {}')\n", name));
     let _ = fs::write(&ida_py, py);
 
@@ -370,6 +436,7 @@ fn process_one_so(
         cff_funcs_kept,
         cff_patches_kept,
         cff_funcs_skipped,
+        detection_funcs,
         gate_status,
         patched_so: patched_so_path,
         ida_script: ida_py.to_string_lossy().into_owned(),
@@ -386,6 +453,7 @@ fn format_json(recs: &[PipelineRecord]) -> String {
         j.push_str(&format!("    \"size\": {},\n", r.size));
         j.push_str(&format!("    \"br_total\": {},\n", r.br_total));
         j.push_str(&format!("    \"svc_total\": {},\n", r.svc_total));
+        j.push_str(&format!("    \"detection_funcs\": {},\n", r.detection_funcs));
         j.push_str(&format!("    \"is_binobf\": {},\n", r.is_binobf));
         j.push_str("    \"stages\": {\n");
         for (k, v) in &r.stage_notes {
@@ -502,7 +570,7 @@ pub fn run_auto_recover(
     fs::write(&manifest, format_json(&records)).expect("failed to write pipeline_summary.json");
 
     let mut md = format!(
-        "# 自动恢复流水线汇总报告（纯 Rust v{}）\n\n- 处理目标数：**{}**\n\n| SO 文件 | 大小 (B) | BR 数 | BINOBF? | `JNI_OnLoad` 返回 | 动态 JNI 数 | 间跳补丁 | 不透明折叠 | CFF 保留(跳过) | 门控验证 |\n|---|---:|---:|:---:|---|---:|---:|---:|---:|---|\n",
+        "# 自动恢复流水线汇总报告（纯 Rust v{}）\n\n- 处理目标数：**{}**\n\n| SO 文件 | 大小 (B) | BR 数 | BINOBF? | 检测函数数 | `JNI_OnLoad` 返回 | 动态 JNI 数 | 间跳补丁 | 不透明折叠 | CFF 保留(跳过) | 门控验证 |\n|---|---:|---:|:---:|---:|---|---:|---:|---:|---:|---|\n",
         env!("CARGO_PKG_VERSION"),
         records.len()
     );
@@ -510,11 +578,12 @@ pub fn run_auto_recover(
         let jni_cnt: usize = r.reg_tables.iter().map(|t| t.entries.len()).sum();
         let ol = r.onload_ret.map(|v| format!("`0x{:x}`", v)).unwrap_or_else(|| "`None`".into());
         md.push_str(&format!(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} / {} ({}) | `{}` |\n",
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} / {} ({}) | `{}` |\n",
             r.name,
             r.size,
             r.br_total,
             if r.is_binobf { "YES" } else { "" },
+            r.detection_funcs,
             ol,
             jni_cnt,
             r.ind_patched,

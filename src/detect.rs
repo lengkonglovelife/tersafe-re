@@ -14,7 +14,7 @@ use crate::devirt::find_plt_targets;
 use crate::elf::{r_u32, Elf64};
 use crate::qimei::{decrypt_qimei_pool, scan_direct_syscalls, SyscallHit};
 use crate::strings::{decode_adrp_page, find_all_decryptors, scan_and_decrypt_all};
-use crate::tprt_strings::decrypt_tprt_pool;
+use crate::tprt_strings::{auto_locate_tprt_pool, decrypt_tprt_pool};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -518,37 +518,39 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
                     let mut max_len: Option<usize> = None;
                     let mut has_ldrb = false;
                     let mut has_strb = false;
-                    let mut key_reg: Option<usize> = None;
-                    for j in 2..14usize {
+                    let mut key_regs: BTreeMap<usize, u8> = BTreeMap::new();
+                    for j in 2..18usize {
                         if p + j * 4 + 4 > t_sz {
                             break;
                         }
                         let wi = r_u32(&elf.data, t_off + p + j * 4);
-                        // MOVZ Wk, #imm16 (candidate key)
+                        // MOVZ Wk, #imm16 (candidate key loaded into register)
                         if (wi & 0x7F80_0000) == 0x5280_0000 {
                             let kr = (wi & 0x1F) as usize;
-                            let imm = ((wi >> 5) & 0xFFFF) as u8;
-                            if imm > 0 && imm < 0x80 && key_reg.is_none() {
-                                key_reg = Some(kr);
-                                key = Some(imm);
+                            let imm = ((wi >> 5) & 0xFFFF) as u32;
+                            if imm > 0 && imm < 0x100 {
+                                key_regs.insert(kr, imm as u8);
+                                if key.is_none() {
+                                    key = Some(imm as u8);
+                                }
                             }
                         }
-                        // LDRB (register offset) 0x38606800
-                        if (wi & 0xFFE0_0C00) == 0x3860_6800 {
+                        // LDRB Wt, [Xn, Xm] (register offset): 0x3860_6800 with mask 0xFFE0_FC00
+                        if (wi & 0xFFE0_FC00) == 0x3860_6800 {
                             has_ldrb = true;
                         }
-                        // STRB (register offset) 0x38206800
-                        if (wi & 0xFFE0_0C00) == 0x3820_6800 {
+                        // STRB Wt, [Xn, Xm] (register offset): 0x3820_6800 with mask 0xFFE0_FC00
+                        if (wi & 0xFFE0_FC00) == 0x3820_6800 {
                             has_strb = true;
                         }
-                        // CMP Xr, #imm12 -> 0xF100001F (SUBS XZR, Xn, #imm)
-                        if (wi & 0xFF80_001F) == 0xF100_001F {
+                        // CMP Xr/Wr, #imm12 -> SUBS XZR/WZR, Rn, #imm (0x7100_001F)
+                        if (wi & 0x7F80_001F) == 0x7100_001F {
                             let imm = ((wi >> 10) & 0xFFF) as usize;
-                            if imm > 0 && imm <= 512 {
+                            if imm >= 2 && imm <= 512 {
                                 max_len = Some(imm);
                             }
                         }
-                        // EOR Wd, Wn, #bitmask
+                        // EOR Wd, Wn, #bitmask (immediate)
                         if (wi & 0xFF80_0000) == 0x5200_0000 {
                             let n = (wi >> 22) & 1;
                             let immr = (wi >> 16) & 0x3F;
@@ -557,7 +559,15 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
                                 key = Some((v & 0xFF) as u8);
                             }
                         }
-                        // B.LO / B.HS / B.NE end of loop
+                        // EOR Wd, Wn, Wm (shifted register)
+                        if (wi & 0x7F20_0000) == 0x4A00_0000 {
+                            let rm = ((wi >> 16) & 0x1F) as usize;
+                            let rn = ((wi >> 5) & 0x1F) as usize;
+                            if let Some(&kv) = key_regs.get(&rm).or_else(|| key_regs.get(&rn)) {
+                                key = Some(kv);
+                            }
+                        }
+                        // Conditional branch ending the loop
                         if (wi & 0xFF00_0000) == 0x5400_0000 && has_ldrb && has_strb {
                             break;
                         }
@@ -717,9 +727,19 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
         }
     }
 
-    // Strategy 2: libtprt 100-handler pool (explicit options)
+    // Strategy 2: libtprt 100-handler pool (auto-located via magic 0x51eb851f or explicit options)
     if mapped_str_refs == 0 {
-        if let (Some(disp), Some(pool), Some(table)) = (opts.tprt_disp, opts.tprt_pool, opts.tprt_table) {
+        let tprt_params = match (opts.tprt_disp, opts.tprt_pool, opts.tprt_table) {
+            (Some(d), Some(p), Some(t)) => Some((d, p, t)),
+            _ => auto_locate_tprt_pool(elf).map(|(auto_d, auto_p, _auto_c, auto_t)| {
+                (
+                    opts.tprt_disp.unwrap_or(auto_d),
+                    opts.tprt_pool.unwrap_or(auto_p),
+                    opts.tprt_table.unwrap_or(auto_t),
+                )
+            }),
+        };
+        if let Some((disp, pool, table)) = tprt_params {
             if let Ok(res) = decrypt_tprt_pool(elf, disp, pool, table) {
                 for (sid, txt) in &res.entries {
                     if let Some(calls) = res.id_to_calls.get(sid) {

@@ -12,6 +12,7 @@ pub struct CffFuncPatches {
     #[allow(dead_code)]
     pub func_va: u64,
     pub patches: Vec<(u64, Vec<u8>)>,
+    pub uncond_only_patches: Vec<(u64, Vec<u8>)>,
     pub uncond_cnt: usize,
     pub csel_cnt: usize,
 }
@@ -374,6 +375,7 @@ fn collect_cff_for_func(
 
     // 7. Collect patches for real blocks jumping straight back to disp_root
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut uncond_only_patches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut uncond_cnt = 0usize;
     let mut csel_cnt = 0usize;
 
@@ -449,23 +451,41 @@ fn collect_cff_for_func(
             if let Some(tgt) = resolve_state(sv) {
                 if tgt != b_va {
                     if let Some(b_enc) = encode_b(last_pc, tgt) {
-                        patches.push((last_pc, b_enc.to_le_bytes().to_vec()));
+                        let bytes = b_enc.to_le_bytes().to_vec();
+                        patches.push((last_pc, bytes.clone()));
+                        uncond_only_patches.push((last_pc, bytes));
                         uncond_cnt += 1;
                     }
                 }
             }
         } else if let Some((idx_i, csel_va, cond4, v1, v2)) = last_csel_s {
             // Case 2: Contiguous CSEL wS, wT, wF, cond; B disp_root
+            // Guard: only overwrite CSEL if neither target block immediately compares `s_aliases`
+            // (protects nested sub-dispatchers that re-read `wS`!).
             if idx_i == b_ins.len() - 2 && !internal_targets.contains(&last_pc) {
                 if let (Some(tt), Some(tf)) = (resolve_state(v1), resolve_state(v2)) {
-                    if let (Some(bcond), Some(buncond)) =
-                        (encode_b_cond(csel_va, tt, cond4), encode_b(last_pc, tf))
-                    {
-                        let mut payload = Vec::with_capacity(8);
-                        payload.extend_from_slice(&bcond.to_le_bytes());
-                        payload.extend_from_slice(&buncond.to_le_bytes());
-                        patches.push((csel_va, payload));
-                        csel_cnt += 1;
+                    let target_rereads_s = [tt, tf].iter().any(|tva| {
+                        blocks
+                            .get(tva)
+                            .map(|tb| {
+                                tb.iter().take(6).any(|&(_, tw)| {
+                                    is_cmp_w(tw)
+                                        .map(|(rn, _, _)| s_aliases.contains(&rn))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !target_rereads_s {
+                        if let (Some(bcond), Some(buncond)) =
+                            (encode_b_cond(csel_va, tt, cond4), encode_b(last_pc, tf))
+                        {
+                            let mut payload = Vec::with_capacity(8);
+                            payload.extend_from_slice(&bcond.to_le_bytes());
+                            payload.extend_from_slice(&buncond.to_le_bytes());
+                            patches.push((csel_va, payload));
+                            csel_cnt += 1;
+                        }
                     }
                 }
             }
@@ -478,6 +498,7 @@ fn collect_cff_for_func(
         Some(CffFuncPatches {
             func_va: f_start,
             patches,
+            uncond_only_patches,
             uncond_cnt,
             csel_cnt,
         })

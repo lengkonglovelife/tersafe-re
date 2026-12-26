@@ -6,10 +6,13 @@ mod detect;
 mod devirt;
 mod elf;
 mod emu;
+mod inflate;
+mod mutivmp_lift;
 mod pipeline;
 mod qimei;
 mod secsdk;
 mod strings;
+mod tp_assets;
 mod tprt_strings;
 mod unicorn_ffi;
 mod vm_lift;
@@ -21,6 +24,7 @@ use detect::{run_detect_scan, DetectOptions};
 use devirt::{devirt_single_func, find_plt_targets, profile_func, scan_vm_and_cff};
 use elf::{bind_str, shannon_entropy, type_str, Elf64, Symbol};
 use emu::{run_emu_check, run_emu_cli};
+use mutivmp_lift::run_secsdk_unpack;
 use pipeline::run_auto_recover;
 use qimei::{run_qimei_analyze, scan_direct_syscalls};
 use secsdk::run_secsdk_vmp;
@@ -30,10 +34,12 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use strings::{find_all_decryptors, scan_and_decrypt_all, DecryptedRef};
+use tp_assets::run_tp_assets;
 use tprt_strings::{
-    run_tprt_strings, DEFAULT_CACHE_VA, DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_TABLE_VA,
+    auto_locate_tprt_pool, run_tprt_strings, DEFAULT_CACHE_VA, DEFAULT_DISP_VA, DEFAULT_POOL_VA,
+    DEFAULT_TABLE_VA,
 };
-use vm_lift::{run_vm_lift, DEFAULT_SECSDK_TABLE_VA, DEFAULT_TPRT_PFN_VA, DEFAULT_TPRT_TABLE_VA};
+use vm_lift::{run_vm_lift, DEFAULT_SECSDK_TABLE_VA};
 
 fn parse_va_arg(s: &str) -> u64 {
     let t = s.trim();
@@ -151,7 +157,9 @@ fn print_usage() {
     eprintln!("  tersafe-re decrypt-strings <elf> [--out <txt>]");
     eprintln!("  tersafe-re tprt-strings <so> [--out <txt>] [--disp <va>] [--pool <va>] [--cache <va>] [--table <va>]");
     eprintln!("  tersafe-re vm-funcs <elf> [--named-only] [--out <md>]");
-    eprintln!("  tersafe-re vm-lift [--tprt <so>] [--tprt-table <va>] [--tprt-pfn <va>] [--secsdk <so>] [--secsdk-table <va>] [--out <txt>]");
+    eprintln!("  tersafe-re vm-lift [--tprt <so>] [--tprt-table <va>] [--tprt-pfn <va>] [--secsdk <so>] [--secsdk-table <va>] [--secsdk-dat <dat>] [--out <txt>]");
+    eprintln!("  tersafe-re secsdk-unpack <dat|apk_or_assets_dir> --out-dir <dir>");
+    eprintln!("  tersafe-re tp-assets <assets_or_apk_dir> [--apk-dir <dir>] [--out <md>]");
     eprintln!("  tersafe-re devirt <elf> --va <addr> [--out <txt>]");
     eprintln!("  tersafe-re deflatten <elf> --va <addr> [--out <txt>] [--dot <file.dot>]");
     eprintln!("  tersafe-re deflat-patch <so> --out <patched.so>");
@@ -165,7 +173,7 @@ fn print_usage() {
     eprintln!("  tersafe-re jpt-recover <elf> [--out <md>] [--ida <py>] [--patch-out <so>]");
     eprintln!("\nDynamic Unicorn FFI & Pipeline Commands:");
     eprintln!("  tersafe-re emu-check [--unicorn-lib <path>]");
-    eprintln!("  tersafe-re emu <so> [--deep] [--pkg <name>] [--assets-dir <dir>] [--watch <start:end>] [--unicorn-lib <path>]");
+    eprintln!("  tersafe-re emu <so> [--deep] [--pkg <name>] [--assets-dir <dir>] [--dump-jit <dir>] [--run-threads] [--watch <start:end>] [--unicorn-lib <path>]");
     eprintln!("  tersafe-re auto-recover <so|dir> --out-dir <dir> [--cache-dir <dir>] [--only <list>] [--skip-patch] [--unicorn-lib <path>]");
 }
 
@@ -208,18 +216,45 @@ fn main() {
         }
         "vm-lift" => {
             let tp = opt_value(&args, "--tprt");
-            let tt = opt_value(&args, "--tprt-table")
-                .map(|s| parse_va_arg(&s))
-                .unwrap_or(DEFAULT_TPRT_TABLE_VA);
-            let tf = opt_value(&args, "--tprt-pfn")
-                .map(|s| parse_va_arg(&s))
-                .unwrap_or(DEFAULT_TPRT_PFN_VA);
+            let tt = opt_value(&args, "--tprt-table").map(|s| parse_va_arg(&s));
+            let tf = opt_value(&args, "--tprt-pfn").map(|s| parse_va_arg(&s));
             let sp = opt_value(&args, "--secsdk");
             let st = opt_value(&args, "--secsdk-table")
                 .map(|s| parse_va_arg(&s))
                 .unwrap_or(DEFAULT_SECSDK_TABLE_VA);
+            let sd = opt_value(&args, "--secsdk-dat");
             let out = opt_value(&args, "--out");
-            run_vm_lift(tp.as_deref(), tt, tf, sp.as_deref(), st, out.as_deref());
+            run_vm_lift(
+                tp.as_deref(),
+                tt,
+                tf,
+                sp.as_deref(),
+                st,
+                sd.as_deref(),
+                out.as_deref(),
+            );
+            return;
+        }
+        "secsdk-unpack" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let target = &args[2];
+            let out_dir =
+                opt_value(&args, "--out-dir").expect("secsdk-unpack requires --out-dir <dir>");
+            run_secsdk_unpack(target, &out_dir);
+            return;
+        }
+        "tp-assets" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let target = &args[2];
+            let apk_dir = opt_value(&args, "--apk-dir");
+            let out = opt_value(&args, "--out");
+            run_tp_assets(target, apk_dir.as_deref(), out.as_deref());
             return;
         }
         "auto-recover" => {
@@ -252,9 +287,20 @@ fn main() {
             let deep = has_flag(&args, "--deep");
             let pkg = opt_value(&args, "--pkg").unwrap_or_else(|| "com.example.app".into());
             let assets = opt_value(&args, "--assets-dir");
+            let dump_jit = opt_value(&args, "--dump-jit");
+            let run_threads = has_flag(&args, "--run-threads");
             let watch = parse_watch_ranges(&args);
             let ul = opt_value(&args, "--unicorn-lib");
-            run_emu_cli(so_path, deep, &pkg, assets.as_deref(), &watch, ul.as_deref());
+            run_emu_cli(
+                so_path,
+                deep,
+                &pkg,
+                assets.as_deref(),
+                &watch,
+                dump_jit.as_deref(),
+                run_threads,
+                ul.as_deref(),
+            );
             return;
         }
         _ => {}
@@ -727,17 +773,22 @@ fn main() {
             run_binobf_recover(&elf, &fname, ro.as_deref(), io.as_deref(), po.as_deref());
         }
         "tprt-strings" => {
+            let auto = auto_locate_tprt_pool(&elf);
             let disp = opt_value(&args, "--disp")
                 .map(|s| parse_va_arg(&s))
+                .or_else(|| auto.map(|x| x.0))
                 .unwrap_or(DEFAULT_DISP_VA);
             let pool = opt_value(&args, "--pool")
                 .map(|s| parse_va_arg(&s))
+                .or_else(|| auto.map(|x| x.1))
                 .unwrap_or(DEFAULT_POOL_VA);
             let cache = opt_value(&args, "--cache")
                 .map(|s| parse_va_arg(&s))
+                .or_else(|| auto.map(|x| x.2))
                 .unwrap_or(DEFAULT_CACHE_VA);
             let table = opt_value(&args, "--table")
                 .map(|s| parse_va_arg(&s))
+                .or_else(|| auto.map(|x| x.3))
                 .unwrap_or(DEFAULT_TABLE_VA);
             let out = opt_value(&args, "--out");
             let fname = Path::new(elf_path).file_name().unwrap().to_string_lossy().into_owned();

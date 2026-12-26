@@ -80,11 +80,36 @@ pub struct RegisteredTable {
 }
 
 #[derive(Debug, Clone)]
+pub struct MmapDump {
+    pub addr: u64,
+    pub size: u64,
+    pub nonzero_bytes: usize,
+    pub svc_vas: Vec<u64>,
+    pub strings: Vec<String>,
+    pub code_prologues: Vec<u64>,
+    pub module_ptrs: Vec<(u64, u64)>, // (offset_in_mmap, target_elf_va)
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadDetail {
+    pub phase: String,
+    pub entry_va: u64,
+    pub arg: u64,
+    pub vtable_va: Option<u64>,
+    pub run_fn_va: Option<u64>,
+    pub thread_name: String,
+    pub micro_exec_ok: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
 pub struct EmuIntrospection {
     pub onload_ret: Option<u64>,
     pub registered_natives: Vec<RegisteredTable>,
     pub mmap_regions: Vec<(u64, u64)>,
+    pub mmap_dumps: Vec<MmapDump>,
     pub threads_spawned: Vec<(String, u64, u64)>,
+    pub thread_details: Vec<ThreadDetail>,
     pub syscalls: Vec<(String, u64, u64, &'static str, String)>,
     pub vfs_log: Vec<(String, &'static str, String, u64)>,
     #[allow(dead_code)]
@@ -1308,6 +1333,30 @@ pub fn introspect_bytes(
     verbose_jni: bool,
     unicorn_lib: Option<&str>,
 ) -> Result<EmuIntrospection, String> {
+    introspect_bytes_ext(
+        raw,
+        deep,
+        pkg_name,
+        assets_dir,
+        watch_ranges,
+        verbose_jni,
+        deep,
+        false,
+        unicorn_lib,
+    )
+}
+
+pub fn introspect_bytes_ext(
+    raw: &[u8],
+    deep: bool,
+    pkg_name: &str,
+    assets_dir: Option<&str>,
+    watch_ranges: &[(u64, u64)],
+    verbose_jni: bool,
+    capture_mmap: bool,
+    run_threads: bool,
+    unicorn_lib: Option<&str>,
+) -> Result<EmuIntrospection, String> {
     let api = UnicornApi::load(unicorn_lib)?;
     let elf = Elf64::parse(raw.to_vec())?;
     let uc = api.open_arm64()?;
@@ -1412,11 +1461,114 @@ pub fn introspect_bytes(
         onload_err = e;
     }
 
+    // Inspect spawned background threads (resolve C++ Thread::RunTrampoline vtable[2] & name at arg+24)
+    let elf_max_va = elf
+        .sections
+        .iter()
+        .map(|s| s.sh_addr + s.sh_size)
+        .max()
+        .unwrap_or(0x0100_0000);
+    let spawned_snapshot = state.threads_spawned.clone();
+    let mut thread_details = Vec::with_capacity(spawned_snapshot.len());
+    for (ti, (ph, entry_va, arg)) in spawned_snapshot.into_iter().enumerate() {
+        let mut vtable_va = None;
+        let mut run_fn_va = None;
+        let mut thread_name = String::new();
+        if arg != 0 {
+            if let Some(vt_raw) = state.read_u64_mem(arg) {
+                if vt_raw >= BASE && vt_raw < BASE + elf_max_va {
+                    vtable_va = Some(vt_raw - BASE);
+                    if let Some(fn_raw) = state.read_u64_mem(vt_raw + 16) {
+                        if fn_raw >= BASE && fn_raw < BASE + elf_max_va {
+                            run_fn_va = Some(fn_raw - BASE);
+                        }
+                    }
+                }
+            }
+            if let Some(s) = state.read_cstr(arg + 24, 64) {
+                if s.len() >= 2 && s.chars().all(|c| (32..127).contains(&(c as u32))) {
+                    thread_name = s;
+                }
+            }
+        }
+        let micro_exec_ok = if run_threads {
+            let tph = format!("thread[{}]", ti);
+            let (_, terr) = state.call(&tph, entry_va, &[arg], 1_500_000);
+            if thread_name.is_empty() && arg != 0 {
+                if let Some(s) = state.read_cstr(arg + 24, 64) {
+                    if s.len() >= 2 && s.chars().all(|c| (32..127).contains(&(c as u32))) {
+                        thread_name = s;
+                    }
+                }
+            }
+            Some(terr.is_none())
+        } else {
+            None
+        };
+        thread_details.push(ThreadDetail {
+            phase: ph,
+            entry_va,
+            arg,
+            vtable_va,
+            run_fn_va,
+            thread_name,
+            micro_exec_ok,
+        });
+    }
+
+    // Snapshot & analyze dynamic mmap/JIT regions before tearing down Unicorn VM
+    let mut mmap_dumps = Vec::new();
+    if capture_mmap {
+        for &(maddr, msz) in &state.mmap_regions {
+            let cap_len = (msz as usize).min(4 * 1024 * 1024);
+            let bytes = state.read_bytes(maddr, cap_len);
+            let nonzero_bytes = bytes.iter().filter(|&&b| b != 0).count();
+            let strings = extract_printable_strings(&bytes, 5, 120);
+            let mut svc_vas = Vec::new();
+            let mut code_prologues = Vec::new();
+            let mut module_ptrs = Vec::new();
+            let mut off = 0usize;
+            while off + 4 <= bytes.len() {
+                let w = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                if w == 0xD400_0001 {
+                    svc_vas.push(maddr + off as u64);
+                }
+                // STP X29, X30, [SP, #imm]! / PACIASP (0xD503233F)
+                if w == 0xD503_233F || (w & 0xFFC0_7FFF) == 0xA980_7BFD || (w & 0xFFC0_7FFF) == 0xA900_7BFD {
+                    if code_prologues.len() < 128 {
+                        code_prologues.push(maddr + off as u64);
+                    }
+                }
+                off += 4;
+            }
+            let mut poff = 0usize;
+            while poff + 8 <= bytes.len() {
+                let q = r_u64(&bytes, poff);
+                if q >= BASE && q < BASE + elf_max_va && module_ptrs.len() < 64 {
+                    module_ptrs.push((poff as u64, q - BASE));
+                }
+                poff += 8;
+            }
+            mmap_dumps.push(MmapDump {
+                addr: maddr,
+                size: msz,
+                nonzero_bytes,
+                svc_vas,
+                strings,
+                code_prologues,
+                module_ptrs,
+                data: bytes,
+            });
+        }
+    }
+
     let res = EmuIntrospection {
         onload_ret,
         registered_natives: state.registered_natives.clone(),
         mmap_regions: state.mmap_regions.clone(),
+        mmap_dumps,
         threads_spawned: state.threads_spawned.clone(),
+        thread_details,
         syscalls: state.syscalls.clone(),
         vfs_log: state.vfs_log.clone(),
         jni_log: state.jni_log.clone(),
@@ -1452,22 +1604,204 @@ pub fn run_emu_check(unicorn_lib: Option<&str>) {
     }
 }
 
+fn extract_printable_strings(bytes: &[u8], min_len: usize, max_items: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < max_items {
+        if (32..127).contains(&bytes[i]) {
+            let start = i;
+            while i < bytes.len() && (32..127).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i - start >= min_len {
+                let s = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Write captured runtime `mmap`/JIT regions to `.bin` files, emit a Markdown summary,
+/// and generate an IDA 9.x segment loader script (`<stem>_ida_load_mmap.py`).
+pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Result<usize, String> {
+    if res.mmap_dumps.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {}", e))?;
+
+    let mut md = format!("# `{}` 运行时 `mmap` 内存区快照与后台线程内省报告\n\n", stem);
+    if !res.thread_details.is_empty() {
+        md.push_str("## 一、后台线程创建与 C++ 虚表真实入口解析\n\n");
+        md.push_str("| Phase | Trampoline VA | `arg` 指针 | C++ `vtable` VA | `vtable[2]` 真实业务 VA | 线程名 (`arg+24`) | 微执行 |\n|---|---|---|---|---|---|---|\n");
+        for td in &res.thread_details {
+            let vt = td
+                .vtable_va
+                .map(|v| format!("`0x{:08x}`", v))
+                .unwrap_or_else(|| "—".into());
+            let rf = td
+                .run_fn_va
+                .map(|v| format!("`0x{:08x}`", v))
+                .unwrap_or_else(|| "—".into());
+            let nm = if td.thread_name.is_empty() {
+                "—".into()
+            } else {
+                format!("`{}`", td.thread_name)
+            };
+            let me = match td.micro_exec_ok {
+                Some(true) => "`OK`",
+                Some(false) => "`STOPPED`",
+                None => "—",
+            };
+            md.push_str(&format!(
+                "| `{}` | `0x{:08x}` | `0x{:x}` | {} | {} | {} | {} |\n",
+                td.phase, td.entry_va, td.arg, vt, rf, nm, me
+            ));
+        }
+        md.push('\n');
+    }
+
+    md.push_str(&format!(
+        "## 二、运行时 `mmap` 动态区域转储清单（共 {} 块）\n\n",
+        res.mmap_dumps.len()
+    ));
+    md.push_str("| # | 映射基址 | 大小 | 非零字节数 | 动态 `SVC #0` 数 | AArch64 序言数 | 模块指针引用数 | 转储文件 |\n|---:|---|---:|---:|---:|---:|---:|---|\n");
+
+    let mut ida_py = String::from(
+        "# Auto-generated by tersafe-re: mount Unicorn runtime mmap/JIT dumps into IDA Pro\nimport os, ida_segment, ida_bytes, ida_funcs, ida_name, idc\n\nBASE_DIR = os.path.dirname(os.path.abspath(__file__))\nSEGMENTS = [\n",
+    );
+
+    for (i, d) in res.mmap_dumps.iter().enumerate() {
+        let bin_name = format!("{}_mmap_0x{:08x}_0x{:x}.bin", stem, d.addr, d.size);
+        let bin_path = out_dir.join(&bin_name);
+        std::fs::write(&bin_path, &d.data).map_err(|e| format!("write {}: {}", bin_name, e))?;
+        md.push_str(&format!(
+            "| {} | `0x{:08x}` | `0x{:x}` ({} B) | {} | {} | {} | {} | `{}` |\n",
+            i + 1,
+            d.addr,
+            d.size,
+            d.size,
+            d.nonzero_bytes,
+            d.svc_vas.len(),
+            d.code_prologues.len(),
+            d.module_ptrs.len(),
+            bin_name
+        ));
+        let pro_list = d
+            .code_prologues
+            .iter()
+            .map(|p| format!("0x{:08x}", p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ida_py.push_str(&format!(
+            "    (0x{:08x}, 0x{:x}, \"{}\", [{}]),\n",
+            d.addr, d.size, bin_name, pro_list
+        ));
+    }
+    md.push('\n');
+
+    for d in &res.mmap_dumps {
+        if !d.svc_vas.is_empty() || !d.module_ptrs.is_empty() || !d.strings.is_empty() || !d.code_prologues.is_empty() {
+            md.push_str(&format!("### 区域 `0x{:08x}` (`0x{:x}` B) 内部结构摘要\n\n", d.addr, d.size));
+            if !d.svc_vas.is_empty() {
+                let svs = d
+                    .svc_vas
+                    .iter()
+                    .take(32)
+                    .map(|v| format!("`0x{:08x}`", v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                md.push_str(&format!("- **动态生成的直调 `SVC #0` 指令**：{}\n", svs));
+            }
+            if !d.code_prologues.is_empty() {
+                let ps = d
+                    .code_prologues
+                    .iter()
+                    .take(32)
+                    .map(|v| format!("`0x{:08x}`", v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                md.push_str(&format!("- **疑似 AArch64 函数序言（共 {} 处）**：{}\n", d.code_prologues.len(), ps));
+            }
+            if !d.module_ptrs.is_empty() {
+                let mp = d
+                    .module_ptrs
+                    .iter()
+                    .take(16)
+                    .map(|(off, t)| format!("`+0x{:x} -> 0x{:08x}`", off, t))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                md.push_str(&format!("- **指向宿主 SO 的回填指针**：{}\n", mp));
+            }
+            if !d.strings.is_empty() {
+                let ss = d
+                    .strings
+                    .iter()
+                    .take(48)
+                    .map(|s| format!("`{}`", s.replace('`', "'")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                md.push_str(&format!("- **内部明文串（展示前 48/{} 条）**：{}\n", d.strings.len(), ss));
+            }
+            md.push('\n');
+        }
+    }
+
+    ida_py.push_str(
+        "]\nfor seg_ea, seg_sz, fname, prologues in SEGMENTS:\n    fpath = os.path.join(BASE_DIR, fname)\n    if not os.path.isfile(fpath):\n        continue\n    blob = open(fpath, 'rb').read()\n    seg_name = f'.jit_{seg_ea:08x}'\n    ida_segment.add_segm(0, seg_ea, seg_ea + seg_sz, seg_name, 'CODE')\n    seg = ida_segment.getseg(seg_ea)\n    if seg:\n        seg.bitness = 2  # 64-bit\n        seg.perm = ida_segment.SEGPERM_READ | ida_segment.SEGPERM_WRITE | ida_segment.SEGPERM_EXEC\n        seg.update()\n    ida_bytes.put_bytes(seg_ea, blob)\n    for fn_ea in prologues:\n        ida_funcs.add_func(fn_ea)\n        ida_name.set_name(fn_ea, f'jit_func_{fn_ea:08x}', ida_name.SN_NOWARN)\nprint(f'Mounted {len(SEGMENTS)} runtime mmap/JIT segments into IDA.')\n",
+    );
+
+    // Also rename resolved C++ thread run_fn targets in the IDA script!
+    for (i, td) in res.thread_details.iter().enumerate() {
+        if let Some(rva) = td.run_fn_va {
+            let clean_nm: String = td
+                .thread_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let sym = if clean_nm.is_empty() {
+                format!("tersafe_bg_thread_run_{}_{:x}", i, rva)
+            } else {
+                format!("tersafe_thread_{}_{:x}", clean_nm, rva)
+            };
+            ida_py.push_str(&format!(
+                "ida_funcs.add_func(0x{:08x})\nida_name.set_name(0x{:08x}, \"{}\", ida_name.SN_NOWARN | ida_name.SN_FORCE)\nidc.set_func_cmt(0x{:08x}, \"[RUNTIME THREAD vtable[2] via 0x{:08x}]\", 1)\n",
+                rva, rva, sym, rva, td.entry_va
+            ));
+        }
+    }
+
+    let md_path = out_dir.join(format!("{}_mmap_analysis.md", stem));
+    let py_path = out_dir.join(format!("{}_ida_load_mmap.py", stem));
+    std::fs::write(&md_path, md).map_err(|e| format!("write md: {}", e))?;
+    std::fs::write(&py_path, ida_py).map_err(|e| format!("write py: {}", e))?;
+    Ok(res.mmap_dumps.len())
+}
+
 pub fn run_emu_cli(
     so_path: &str,
     deep: bool,
     pkg_name: &str,
     assets_dir: Option<&str>,
     watch_ranges: &[(u64, u64)],
+    dump_jit_dir: Option<&str>,
+    run_threads: bool,
     unicorn_lib: Option<&str>,
 ) {
     let raw = std::fs::read(so_path).expect("failed to read SO file");
-    let res = introspect_bytes(
+    let res = introspect_bytes_ext(
         &raw,
         deep,
         pkg_name,
         assets_dir,
         watch_ranges,
         true,
+        deep || dump_jit_dir.is_some(),
+        run_threads,
         unicorn_lib,
     )
     .unwrap_or_else(|e| {
@@ -1491,16 +1825,50 @@ pub fn run_emu_cli(
             t.entries.len()
         );
     }
-    if !res.mmap_regions.is_empty() {
+    if !res.mmap_dumps.is_empty() {
+        println!("  mmap JIT:      {} regions captured", res.mmap_dumps.len());
+        for d in &res.mmap_dumps {
+            println!(
+                "    0x{:08x} (size=0x{:x}, nonzero={} B, prologues={}, mod_ptrs={}, strs={})",
+                d.addr,
+                d.size,
+                d.nonzero_bytes,
+                d.code_prologues.len(),
+                d.module_ptrs.len(),
+                d.strings.len()
+            );
+        }
+    } else if !res.mmap_regions.is_empty() {
         println!("  mmap JIT:      {} regions", res.mmap_regions.len());
         for (a, s) in &res.mmap_regions {
             println!("    0x{:08x} (size=0x{:x})", a, s);
         }
     }
-    if !res.threads_spawned.is_empty() {
-        println!("  threads:       {} spawned", res.threads_spawned.len());
-        for (ph, entry, arg) in &res.threads_spawned {
-            println!("    [{}] entry=0x{:08x} arg=0x{:x}", ph, entry, arg);
+    if !res.thread_details.is_empty() {
+        println!("  threads:       {} spawned", res.thread_details.len());
+        for td in &res.thread_details {
+            println!(
+                "    [{}] entry=0x{:08x} arg=0x{:x} vtable={:?} real_run_fn={} name={:?} ran={:?}",
+                td.phase,
+                td.entry_va,
+                td.arg,
+                td.vtable_va.map(|v| format!("0x{:08x}", v)),
+                td.run_fn_va
+                    .map(|v| format!("0x{:08x}", v))
+                    .unwrap_or_else(|| "None".into()),
+                td.thread_name,
+                td.micro_exec_ok
+            );
+        }
+    }
+    if let Some(d_dir) = dump_jit_dir {
+        let stem = Path::new(so_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "target".into());
+        match save_mmap_dumps(&res, Path::new(d_dir), &stem) {
+            Ok(n) => println!("  dumped mmap:   {} region(s) + IDA loader -> {}", n, d_dir),
+            Err(e) => eprintln!("  dump-jit err:  {}", e),
         }
     }
     if !res.watch_hits.is_empty() {

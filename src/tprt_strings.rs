@@ -2,12 +2,106 @@
 
 use crate::arm64::{decode_b_bl_target, decode_bitmask_imm, decode_mov_const};
 use crate::elf::{r_u32, Elf64};
+use crate::strings::{decode_adr_imm, decode_adrp_page};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_DISP_VA: u64 = 0x0011_335C;
 pub const DEFAULT_POOL_VA: u64 = 0x0017_0C30;
 pub const DEFAULT_CACHE_VA: u64 = 0x001B_F758;
 pub const DEFAULT_TABLE_VA: u64 = 0x0019_B110;
+
+fn resolve_const_getter(elf: &Elf64, helper_va: u64) -> Option<u64> {
+    let off = elf.va_to_offset(helper_va)?;
+    if off + 8 > elf.data.len() {
+        return None;
+    }
+    let ins0 = r_u32(&elf.data, off);
+    let ins1 = r_u32(&elf.data, off + 4);
+    if let Some(page) = decode_adrp_page(helper_va, ins0) {
+        if (ins1 & 0xFF80_0000) == 0x9100_0000 {
+            let sh = if ((ins1 >> 22) & 1) != 0 { 12 } else { 0 };
+            let add_imm = (((ins1 >> 10) & 0xFFF) as u64) << sh;
+            return Some(page + add_imm);
+        }
+    }
+    if let Some(addr) = decode_adr_imm(helper_va, ins0) {
+        return Some(addr);
+    }
+    if ins0 == 0xD503_201F {
+        if let Some(addr) = decode_adr_imm(helper_va + 4, ins1) {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+/// Auto-locate `(disp_va, pool_va, cache_va, table_va)` across any build of `libtprt.so`
+/// by matching the `id % 100` magic multiplier `0x51eb851f` (`MOV W8, #0x851F; MOVK W8, #0x51EB, LSL #16; SMULL X8, W0, W8`).
+pub fn auto_locate_tprt_pool(elf: &Elf64) -> Option<(u64, u64, u64, u64)> {
+    let text = elf.section(".text")?;
+    let t_off = text.sh_offset as usize;
+    let t_va = text.sh_addr;
+    let t_sz = text.sh_size as usize;
+    let mut p = 0usize;
+    while p + 56 <= t_sz && t_off + p + 56 <= elf.data.len() {
+        let w0 = r_u32(&elf.data, t_off + p);
+        let w1 = r_u32(&elf.data, t_off + p + 4);
+        let w2 = r_u32(&elf.data, t_off + p + 8);
+        if w0 == 0x5290_A3E8 && w1 == 0x72AA_3D68 && w2 == 0x9B28_7C08 {
+            let disp_va = t_va + p as u64;
+            let mut table_va = None;
+            let mut has_br = false;
+            let mut page_reg = [None::<u64>; 32];
+            for k in 3..14usize {
+                let pc = disp_va + (k as u64) * 4;
+                let wk = r_u32(&elf.data, t_off + p + k * 4);
+                if let Some(addr) = decode_adr_imm(pc, wk) {
+                    table_va = Some(addr);
+                } else if let Some(pg) = decode_adrp_page(pc, wk) {
+                    page_reg[(wk & 0x1F) as usize] = Some(pg);
+                } else if (wk & 0xFF80_0000) == 0x9100_0000 {
+                    let rn = ((wk >> 5) & 0x1F) as usize;
+                    if let Some(pg) = page_reg[rn] {
+                        let sh = if ((wk >> 22) & 1) != 0 { 12 } else { 0 };
+                        let add_imm = (((wk >> 10) & 0xFFF) as u64) << sh;
+                        table_va = Some(pg + add_imm);
+                    }
+                } else if (wk & 0xFFFF_FC1F) == 0xD61F_0000 {
+                    has_br = true;
+                    break;
+                }
+            }
+            if has_br {
+                if let Some(tbl) = table_va {
+                    let h0 = elf.read_ptr_resolved(tbl);
+                    if let Some(h_off) = elf.va_to_offset(h0) {
+                        let mut getters = Vec::new();
+                        let lim = 16usize.min((elf.data.len().saturating_sub(h_off)) / 4);
+                        for j in 0..lim {
+                            let hpc = h0 + (j as u64) * 4;
+                            let hw = r_u32(&elf.data, h_off + j * 4);
+                            if let Some((true, tgt)) = decode_b_bl_target(hpc, hw) {
+                                if let Some(val) = resolve_const_getter(elf, tgt) {
+                                    getters.push(val);
+                                    if getters.len() == 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if getters.len() >= 1 {
+                            let pool_va = getters[0];
+                            let cache_va = getters.get(1).copied().unwrap_or(0);
+                            return Some((disp_va, pool_va, cache_va, tbl));
+                        }
+                    }
+                }
+            }
+        }
+        p += 4;
+    }
+    None
+}
 
 #[derive(Debug, Clone)]
 pub struct HandlerStep {
@@ -177,46 +271,211 @@ fn is_ascii_printable_str(s: &str) -> bool {
             .all(|c| (32..127).contains(&(c as u32)) || matches!(c, '\t' | '\r' | '\n'))
 }
 
-fn decode_w0_back(data: &[u8], t_off: usize, p: usize) -> Option<usize> {
+fn eval_reg_back(
+    data: &[u8],
+    t_off: usize,
+    t_va: u64,
+    start_p: usize,
+    target_reg: usize,
+    leaders: &BTreeSet<u64>,
+    func_consts: &[Option<u32>; 32],
+    stack_slots: &BTreeMap<(usize, i64), Vec<u32>>,
+    elf: &Elf64,
+    pool_len: usize,
+) -> Vec<usize> {
     let mut hi_part: Option<u32> = None;
-    for back in 1..10usize {
-        if p < back * 4 {
+    let mut cur_reg = target_reg;
+    for back in 1..18usize {
+        if start_p < back * 4 {
             break;
         }
-        let w = r_u32(data, t_off + p - back * 4);
-        // MOVZ W0, #imm16, LSL #0
-        if (w & 0xFFE0_001F) == 0x5280_0000 {
+        let ins_p = start_p - back * 4;
+        let ins_pc = t_va + ins_p as u64;
+        let w = r_u32(data, t_off + ins_p);
+
+        // MOVZ Wcur, #imm16, LSL #0
+        if (w & 0xFFE0_001F) == (0x5280_0000 | (cur_reg as u32)) {
             let lo = (w >> 5) & 0xFFFF;
-            return Some(hi_part.map(|h| (h | lo) as usize).unwrap_or(lo as usize));
+            let v = hi_part.map(|h| h | lo).unwrap_or(lo) as usize;
+            return vec![v];
         }
-        // MOVZ W0, #imm16, LSL #16
-        if (w & 0xFFE0_001F) == 0x52A0_0000 {
+        // MOVZ Wcur, #imm16, LSL #16
+        if (w & 0xFFE0_001F) == (0x52A0_0000 | (cur_reg as u32)) {
             let hi = ((w >> 5) & 0xFFFF) << 16;
-            return Some(hi as usize);
+            return vec![hi as usize];
         }
-        // MOV W0, WZR
-        if w == 0x2A1F_03E0 {
-            return Some(0);
+        // MOV Wcur, WZR
+        if w == (0x2A1F_03E0 | (cur_reg as u32)) {
+            return vec![0];
         }
-        // MOVK W0, #imm16, LSL #16
-        if (w & 0xFFE0_001F) == 0x72A0_0000 {
+        // MOVK Wcur, #imm16, LSL #16
+        if (w & 0xFFE0_001F) == (0x72A0_0000 | (cur_reg as u32)) {
             hi_part = Some(((w >> 5) & 0xFFFF) << 16);
+            if leaders.contains(&ins_pc) {
+                break;
+            }
             continue;
         }
-        // ORR W0, WZR, #bitmask (MOV W0, #imm alias)
+        // ORR Wcur, WZR, #bitmask
         let dummy = [None; 32];
-        if (w & 0xFFE0_03FF) == 0x3200_03E0 {
-            if let Some((0, false, v)) = decode_mov_const(w, &dummy) {
-                return Some(v as usize);
+        if (w & 0xFFE0_03FF) == (0x3200_03E0 | (cur_reg as u32)) {
+            if let Some((r, false, v)) = decode_mov_const(w, &dummy) {
+                if r == cur_reg {
+                    return vec![v as usize];
+                }
             }
         }
-        // Stop at previous BL/B/RET
+        // MOV Wcur, Wrm (ORR Wcur, WZR, Wrm)
+        if (w & 0xFFE0_FFE0) == 0x2A00_03E0 && ((w & 0x1F) as usize) == cur_reg {
+            let rm = ((w >> 16) & 0x1F) as usize;
+            if rm == 31 {
+                return vec![0];
+            }
+            cur_reg = rm;
+            hi_part = None;
+            if leaders.contains(&ins_pc) {
+                break;
+            }
+            continue;
+        }
+        // CSEL Wcur, Wn, Wm, cond -> resolve BOTH branches!
+        if (w & 0xFFE0_0C1F) == (0x1A80_0000 | (cur_reg as u32)) {
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rm = ((w >> 16) & 0x1F) as usize;
+            let mut out = Vec::new();
+            for r_br in [rn, rm] {
+                if r_br == 31 {
+                    out.push(0);
+                } else {
+                    for v in eval_reg_back(
+                        data,
+                        t_off,
+                        t_va,
+                        ins_p,
+                        r_br,
+                        leaders,
+                        func_consts,
+                        stack_slots,
+                        elf,
+                        pool_len,
+                    ) {
+                        if !out.contains(&v) {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        // LDUR Wcur, [X29/SP, #simm9]
+        if (w & 0xFFE0_0C1F) == (0xB840_0000 | (cur_reg as u32)) {
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let mut simm = ((w >> 12) & 0x1FF) as i64;
+            if (simm & 0x100) != 0 {
+                simm -= 0x200;
+            }
+            if let Some(vals) = stack_slots.get(&(rn, simm)) {
+                return vals.iter().map(|&x| x as usize).collect();
+            }
+            return Vec::new();
+        }
+        // LDR Wcur, [X29/SP, #uimm12*4]
+        if (w & 0xFFC0_001F) == (0xB940_0000 | (cur_reg as u32)) {
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let uimm = ((((w >> 10) & 0xFFF) as usize) * 4) as i64;
+            if let Some(vals) = stack_slots.get(&(rn, uimm)) {
+                return vals.iter().map(|&x| x as usize).collect();
+            }
+            return Vec::new();
+        }
+        // LDR Wcur, [Xbase, Xidx, LSL #2] -> static u32[] ID array in .rodata!
+        if (w & 0xFFE0_0C1F) == (0xB860_0800 | (cur_reg as u32)) {
+            let r_base = ((w >> 5) & 0x1F) as usize;
+            // Look back for ADR / ADRP+ADD setting Xbase
+            let mut adrp_pg: Option<u64> = None;
+            let mut add_off: u64 = 0;
+            for b2 in 1..16usize {
+                if ins_p < b2 * 4 {
+                    break;
+                }
+                let p2 = ins_p - b2 * 4;
+                let pc2 = t_va + p2 as u64;
+                let w2 = r_u32(data, t_off + p2);
+                if (w2 & 0x1F) as usize == r_base {
+                    if let Some(addr) = decode_adr_imm(pc2, w2) {
+                        adrp_pg = Some(addr);
+                        break;
+                    }
+                    if let Some(pg) = decode_adrp_page(pc2, w2) {
+                        adrp_pg = Some(pg + add_off);
+                        break;
+                    }
+                    if (w2 & 0xFF80_0000) == 0x9100_0000 && (((w2 >> 5) & 0x1F) as usize) == r_base {
+                        let sh = if ((w2 >> 22) & 1) != 0 { 12 } else { 0 };
+                        add_off = (((w2 >> 10) & 0xFFF) as u64) << sh;
+                    }
+                }
+            }
+            if let Some(arr_va) = adrp_pg {
+                if let Some(arr_off) = elf.va_to_offset(arr_va) {
+                    let mut ids = Vec::new();
+                    for k in 0..32usize {
+                        if arr_off + (k + 1) * 4 > elf.data.len() {
+                            break;
+                        }
+                        let cand = r_u32(&elf.data, arr_off + k * 4) as usize;
+                        if cand > 0 && cand + 2 < pool_len {
+                            if !ids.contains(&cand) {
+                                ids.push(cand);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !ids.is_empty() {
+                        return ids;
+                    }
+                }
+            }
+            return Vec::new();
+        }
+
+        // Stop at BL/BLR/B/RET; if BL/BLR and cur_reg < 19, X0..X18 were clobbered!
         let top = w & 0xFC00_0000;
-        if top == 0x9400_0000 || top == 0x1400_0000 || w == 0xD65F_03C0 {
+        let is_blr = (w & 0xFFFF_FC1F) == 0xD63F_0000;
+        if top == 0x9400_0000 || is_blr {
+            if cur_reg < 19 {
+                return Vec::new();
+            }
+        } else if top == 0x1400_0000 || w == 0xD65F_03C0 || (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+            break;
+        } else {
+            // Any other instruction overwriting `cur_reg` (excluding stores/compares/branches) stops backtracking!
+            let is_store = ((w & 0x3B00_0000) == 0x3900_0000 && ((w >> 22) & 3) == 0)
+                || (w & 0x3E40_0000) == 0x2800_0000
+                || (w & 0x3B20_0C00) == 0x3800_0000 && ((w >> 22) & 3) == 0;
+            let is_cond_br = (w & 0xFF00_0010) == 0x5400_0000
+                || (w & 0x7E00_0000) == 0x3400_0000
+                || (w & 0x7E00_0000) == 0x3600_0000;
+            if !is_store && !is_cond_br && ((w & 0x1F) as usize) == cur_reg && cur_reg < 31 {
+                return Vec::new();
+            }
+        }
+
+        // Stop at basic-block leader boundary so we never steal an unrelated W0 from an earlier block!
+        if leaders.contains(&ins_pc) {
             break;
         }
     }
-    hi_part.map(|h| h as usize)
+    if let Some(h) = hi_part {
+        return vec![h as usize];
+    }
+    if (19..=28).contains(&cur_reg) {
+        if let Some(v) = func_consts[cur_reg] {
+            return vec![v as usize];
+        }
+    }
+    Vec::new()
 }
 
 pub fn categorize_string(s: &str) -> &'static str {
@@ -309,7 +568,7 @@ pub fn decrypt_tprt_pool(
     let pool_off = elf
         .va_to_offset(pool_va)
         .ok_or_else(|| format!("pool VA 0x{:08x} is not mapped in file", pool_va))?;
-    let pool_max = 0x10000usize.min(elf.data.len().saturating_sub(pool_off));
+    let pool_max = 0x40000usize.min(elf.data.len().saturating_sub(pool_off));
     let pool = &elf.data[pool_off..pool_off + pool_max];
 
     let handlers = extract_handler_steps(elf, table_va);
@@ -326,25 +585,187 @@ pub fn decrypt_tprt_pool(
     let t_va = text.sh_addr;
     let t_sz = text.sh_size as usize;
 
+    // Precompute basic-block leaders across `.text` and per-function callee-saved / stack-slot constants
+    let mut leaders: BTreeSet<u64> = BTreeSet::new();
+    for f in &elf.fdes {
+        leaders.insert(f.start);
+    }
+    let mut q = 0usize;
+    while q + 4 <= t_sz && t_off + q + 4 <= elf.data.len() {
+        let qw = r_u32(&elf.data, t_off + q);
+        let qpc = t_va + q as u64;
+        if let Some(tgt) = crate::arm64::decode_direct_branch_target(qpc, qw) {
+            if tgt >= t_va && tgt < t_va + t_sz as u64 {
+                leaders.insert(tgt);
+            }
+            if (qw & 0xFC00_0000) != 0x1400_0000 {
+                leaders.insert(qpc + 4);
+            }
+        }
+        q += 4;
+    }
+
     let mut total_calls = 0usize;
     let mut bl_calls = 0usize;
     let mut tail_calls = 0usize;
     let mut id_to_calls: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
 
+    // Scan per-FDE (plus any gap callsites) so stack-slot & callee-saved constants propagate cleanly
+    let mut visited_pcs: BTreeSet<u64> = BTreeSet::new();
+    for f in &elf.fdes {
+        if f.start < t_va || f.end > t_va + t_sz as u64 || f.size < 4 {
+            continue;
+        }
+        let f_rel = (f.start - t_va) as usize;
+        let f_len = f.size as usize;
+        if t_off + f_rel + f_len > elf.data.len() {
+            continue;
+        }
+        let mut has_disp_call = false;
+        for off in (0..f_len).step_by(4) {
+            let pc = f.start + off as u64;
+            let w = r_u32(&elf.data, t_off + f_rel + off);
+            if let Some((_, tgt)) = decode_b_bl_target(pc, w) {
+                if tgt == disp_va {
+                    has_disp_call = true;
+                    break;
+                }
+            }
+        }
+        if !has_disp_call {
+            continue;
+        }
+
+        let mut regs = [None::<u64>; 32];
+        let mut func_consts = [None::<u32>; 32];
+        let mut ambig = [false; 32];
+        let mut stack_slots: BTreeMap<(usize, i64), Vec<u32>> = BTreeMap::new();
+        for off in (0..f_len).step_by(4) {
+            let w = r_u32(&elf.data, t_off + f_rel + off);
+            if let Some((rd, is64, val)) = decode_mov_const(w, &regs) {
+                regs[rd] = Some(val);
+                if !is64 && (19..=28).contains(&rd) {
+                    let v32 = val as u32;
+                    if let Some(prev) = func_consts[rd] {
+                        if prev != v32 {
+                            ambig[rd] = true;
+                        }
+                    } else {
+                        func_consts[rd] = Some(v32);
+                    }
+                }
+            } else {
+                // STUR Wt, [X29/SP, #simm9]
+                if (w & 0xFFE0_0C00) == 0xB800_0000 {
+                    let rt = (w & 0x1F) as usize;
+                    let rn = ((w >> 5) & 0x1F) as usize;
+                    let mut simm = ((w >> 12) & 0x1FF) as i64;
+                    if (simm & 0x100) != 0 {
+                        simm -= 0x200;
+                    }
+                    if let Some(v) = if rt == 31 { Some(0) } else { regs[rt] } {
+                        let v32 = v as u32;
+                        if (v32 as usize) + 2 < pool.len() {
+                            let e = stack_slots.entry((rn, simm)).or_default();
+                            if !e.contains(&v32) {
+                                e.push(v32);
+                            }
+                        }
+                    }
+                } else if (w & 0xFFC0_0000) == 0xB900_0000 {
+                    // STR Wt, [X29/SP, #uimm12*4]
+                    let rt = (w & 0x1F) as usize;
+                    let rn = ((w >> 5) & 0x1F) as usize;
+                    let uimm = ((((w >> 10) & 0xFFF) as usize) * 4) as i64;
+                    if let Some(v) = if rt == 31 { Some(0) } else { regs[rt] } {
+                        let v32 = v as u32;
+                        if (v32 as usize) + 2 < pool.len() {
+                            let e = stack_slots.entry((rn, uimm)).or_default();
+                            if !e.contains(&v32) {
+                                e.push(v32);
+                            }
+                        }
+                    }
+                } else {
+                    let rd = (w & 0x1F) as usize;
+                    if rd < 31 {
+                        regs[rd] = None;
+                    }
+                }
+            }
+        }
+        for r in 19..=28 {
+            if ambig[r] {
+                func_consts[r] = None;
+            }
+        }
+
+        for off in (0..f_len).step_by(4) {
+            let p = f_rel + off;
+            let pc = f.start + off as u64;
+            let w = r_u32(&elf.data, t_off + p);
+            if let Some((is_bl, tgt)) = decode_b_bl_target(pc, w) {
+                if tgt == disp_va {
+                    visited_pcs.insert(pc);
+                    total_calls += 1;
+                    if is_bl {
+                        bl_calls += 1;
+                    } else {
+                        tail_calls += 1;
+                    }
+                    let sids = eval_reg_back(
+                        &elf.data,
+                        t_off,
+                        t_va,
+                        p,
+                        0,
+                        &leaders,
+                        &func_consts,
+                        &stack_slots,
+                        elf,
+                        pool.len(),
+                    );
+                    for sid in sids {
+                        if sid + 2 < pool.len() {
+                            id_to_calls.entry(sid).or_default().push(pc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut p = 0usize;
     while p + 4 <= t_sz && t_off + p + 4 <= elf.data.len() {
         let w = r_u32(&elf.data, t_off + p);
         let pc = t_va + p as u64;
-        if let Some((is_bl, tgt)) = decode_b_bl_target(pc, w) {
-            if tgt == disp_va {
-                total_calls += 1;
-                if is_bl {
-                    bl_calls += 1;
-                } else {
-                    tail_calls += 1;
-                }
-                if let Some(sid) = decode_w0_back(&elf.data, t_off, p) {
-                    id_to_calls.entry(sid).or_default().push(pc);
+        if !visited_pcs.contains(&pc) {
+            if let Some((is_bl, tgt)) = decode_b_bl_target(pc, w) {
+                if tgt == disp_va {
+                    total_calls += 1;
+                    if is_bl {
+                        bl_calls += 1;
+                    } else {
+                        tail_calls += 1;
+                    }
+                    let empty_fc = [None::<u32>; 32];
+                    let empty_ss = BTreeMap::new();
+                    for sid in eval_reg_back(
+                        &elf.data,
+                        t_off,
+                        t_va,
+                        p,
+                        0,
+                        &leaders,
+                        &empty_fc,
+                        &empty_ss,
+                        elf,
+                        pool.len(),
+                    ) {
+                        if sid + 2 < pool.len() {
+                            id_to_calls.entry(sid).or_default().push(pc);
+                        }
+                    }
                 }
             }
         }

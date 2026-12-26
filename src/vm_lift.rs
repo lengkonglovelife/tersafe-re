@@ -2,7 +2,7 @@
 
 use crate::arm64::{decode_b_bl_target, is_b_cond, is_b_uncond, is_bl, is_br, RET};
 use crate::elf::{r_i32, r_u32, Elf64};
-use crate::tprt_strings::extract_handler_steps;
+use crate::tprt_strings::{auto_locate_tprt_pool, extract_handler_steps};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -411,14 +411,15 @@ pub fn lift_secsdk_mutivmp(elf: &Elf64, tbl_va: u64) -> (Vec<VmHandlerIr>, BTree
 
 pub fn run_vm_lift(
     tprt_path: Option<&str>,
-    tprt_tbl: u64,
-    tprt_pfn: u64,
+    tprt_tbl_opt: Option<u64>,
+    tprt_pfn_opt: Option<u64>,
     secsdk_path: Option<&str>,
     secsdk_tbl: u64,
+    secsdk_dat: Option<&str>,
     out_file: Option<&str>,
 ) {
-    if tprt_path.is_none() && secsdk_path.is_none() {
-        eprintln!("vm-lift error: at least one of --tprt or --secsdk must be provided");
+    if tprt_path.is_none() && secsdk_path.is_none() && secsdk_dat.is_none() {
+        eprintln!("vm-lift error: at least one of --tprt, --secsdk, or --secsdk-dat must be provided");
         std::process::exit(1);
     }
 
@@ -432,6 +433,17 @@ pub fn run_vm_lift(
             .file_name()
             .map(|x| x.to_string_lossy().into_owned())
             .unwrap_or_else(|| tp.to_string());
+        let tprt_tbl = tprt_tbl_opt
+            .or_else(|| auto_locate_tprt_pool(&elf).map(|(_, _, _, tbl)| tbl))
+            .unwrap_or(DEFAULT_TPRT_TABLE_VA);
+        let tprt_pfn = tprt_pfn_opt
+            .or_else(|| {
+                elf.symbols
+                    .iter()
+                    .find(|s| s.name == "g_tprt_pfn_array" && s.value != 0)
+                    .map(|s| s.value)
+            })
+            .unwrap_or(DEFAULT_TPRT_PFN_VA);
         let h100 = extract_handler_steps(&elf, tprt_tbl);
         let pfn_slots = lift_tprt_pfn_array(&elf, tprt_pfn);
         let lifted_cnt = h100.iter().filter(|h| h.c_add.is_some()).count();
@@ -532,6 +544,34 @@ pub fn run_vm_lift(
             ));
         }
         md.push('\n');
+    }
+
+    if let Some(dp) = secsdk_dat {
+        let unpacked = crate::mutivmp_lift::unpack_mutivmp_dat(Path::new(dp)).unwrap_or_else(|e| {
+            eprintln!("vm-lift --secsdk-dat error: {}", e);
+            std::process::exit(1);
+        });
+        println!(
+            "[secsdk-dat {}] unpacked embedded DEX ({} B) + lifted {} virtualized methods to pseudo-C",
+            unpacked.file_name,
+            unpacked.dex_bytes.as_ref().map(|x| x.len()).unwrap_or(0),
+            unpacked.methods.len()
+        );
+        summary_parts.push(format!("vmp_methods={}", unpacked.methods.len()));
+        md.push_str(&format!(
+            "## 4. `{}` Full Bytecode -> Pseudo-C Decompilation ({} virtualized methods, key=`{}`)\n\n```c\n",
+            unpacked.file_name,
+            unpacked.methods.len(),
+            unpacked.dynamic_key
+        ));
+        for m in &unpacked.methods {
+            md.push_str(&crate::mutivmp_lift::decompile_vmp_method_to_c(
+                m,
+                unpacked.dex_pool.as_ref(),
+            ));
+            md.push('\n');
+        }
+        md.push_str("```\n\n");
     }
 
     let summary = format!(

@@ -306,14 +306,247 @@ fn is_text_range(elf: &Elf64, va: u64) -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub struct SwitchTableInfo {
+    pub br_va: u64,
+    pub start_ea: u64,
+    pub table_va: u64,
+    pub base_va: u64,
+    pub ncases: usize,
+    pub elsize: u8,
+    pub is_signed: bool,
+    pub shift: u8,
+    pub default_va: Option<u64>,
+    pub targets: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct IndirectSolveResult {
     pub funcs_with_br: usize,
     pub total_br: usize,
     pub resolved: BTreeMap<u64, Vec<u64>>,
+    pub switch_tables: Vec<SwitchTableInfo>,
     pub patch_quads: Vec<(u64, u32, u64, u64)>,       // BINOBF CSEL;LDR;ADD/SUB;BR
     pub patch_binobf_triples: Vec<(u64, u64)>,        // BINOBF uncond LDR;ADD/SUB;BR
     pub patch_triples_jpt: Vec<(u64, u32, u64, u64)>, // JPT CSEL;LDR;BR
     pub patch_jpt_pairs: Vec<(u64, u64)>,             // JPT uncond LDR;BR
+}
+
+fn resolve_reg_addr_back(f_start: u64, insns: &[u32], upto: usize, target_reg: usize) -> Option<u64> {
+    let mut add_off = 0u64;
+    for back in 1..=20usize {
+        if upto < back {
+            break;
+        }
+        let idx = upto - back;
+        let pc = f_start + (idx as u64) * 4;
+        let w = insns[idx];
+        if ((w & 0x1F) as usize) == target_reg {
+            if let Some((_, is_page, val)) = decode_adr_adrp(pc, w) {
+                return Some(if is_page { val.wrapping_add(add_off) } else { val });
+            }
+            if (w & 0xFF80_0000) == 0x9100_0000 && (((w >> 5) & 0x1F) as usize) == target_reg {
+                let sh = ((w >> 22) & 1) * 12;
+                let imm12 = (((w >> 10) & 0xFFF) as u64) << sh;
+                add_off = add_off.wrapping_add(imm12);
+                continue;
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn try_solve_compiler_switch(
+    elf: &Elf64,
+    f_start: u64,
+    f_end: u64,
+    insns: &[u32],
+    br_idx: usize,
+    br_rn: usize,
+) -> Option<SwitchTableInfo> {
+    let br_va = f_start + (br_idx as u64) * 4;
+    // 1. Find bounds check `SUBS Wzr/Wt, Widx, #imm` + conditional branch within preceding 28 instructions
+    let win_start = br_idx.saturating_sub(28);
+    let mut ncases_opt: Option<(usize, Option<u64>, u64)> = None;
+    for k in (win_start..br_idx).rev() {
+        let w = insns[k];
+        if (w & 0xFF80_0000) == 0x7100_0000 {
+            let sh = ((w >> 22) & 1) * 12;
+            let imm = (((w >> 10) & 0xFFF) as usize) << sh;
+            // Look ahead 1..4 instructions for B.<cond>
+            for fwd in 1..=4usize {
+                if k + fwd >= br_idx {
+                    break;
+                }
+                let bw = insns[k + fwd];
+                let bpc = f_start + ((k + fwd) as u64) * 4;
+                if (bw & 0xFF00_0010) == 0x5400_0000 {
+                    let cond = bw & 0xF;
+                    let btgt = decode_direct_branch_target(bpc, bw);
+                    let nc = match cond {
+                        8 | 12 => Some((imm + 1, btgt)), // B.HI / B.GT -> 0..=imm
+                        2 | 10 => Some((imm, btgt)),     // B.CS(HS) / B.GE -> 0..imm
+                        9 | 13 => Some((imm + 1, None)), // B.LS / B.LE into switch
+                        _ => None,
+                    };
+                    if let Some((n_c, def_va)) = nc {
+                        if (2..=512).contains(&n_c) {
+                            ncases_opt = Some((n_c, def_va, f_start + (k as u64) * 4));
+                            break;
+                        }
+                    }
+                }
+            }
+            if ncases_opt.is_some() {
+                break;
+            }
+        }
+    }
+    let (ncases, default_va, start_ea) = ncases_opt?;
+
+    // 2. Find register-offset table load `LDRB/LDRSB/LDRH/LDRSH/LDRSW/LDR` within 8 instructions before BR
+    let ld_start = br_idx.saturating_sub(8);
+    let mut ld_found: Option<(usize, usize, usize, u8, bool)> = None; // (ld_idx, rd_off, rn_tbl, elsize, is_signed)
+    for k in (ld_start..br_idx).rev() {
+        let w = insns[k];
+        if (w & 0x3B20_0C00) == 0x3820_0800 && ((w >> 22) & 3) != 0 {
+            let size_bits = (w >> 30) & 3;
+            let opc = (w >> 22) & 3;
+            let elsize = 1u8 << size_bits;
+            let is_signed = opc >= 2;
+            let rd_off = (w & 0x1F) as usize;
+            let rn_tbl = ((w >> 5) & 0x1F) as usize;
+            ld_found = Some((k, rd_off, rn_tbl, elsize, is_signed));
+            break;
+        }
+    }
+    let (ld_idx, rd_off, rn_tbl, elsize, is_signed) = ld_found?;
+    let table_va = resolve_reg_addr_back(f_start, insns, ld_idx, rn_tbl)?;
+    let tbl_off = elf.va_to_offset(table_va)?;
+
+    // 3. Determine target computation between ld_idx+1..br_idx
+    let mut base_va = 0u64;
+    let mut shift = 0u8;
+    let mut direct_ptr64 = elsize == 8 && rd_off == br_rn && ld_idx + 1 == br_idx;
+
+    if !direct_ptr64 {
+        let mut found_add = false;
+        for k in (ld_idx + 1)..br_idx {
+            let w = insns[k];
+            if ((w & 0x1F) as usize) != br_rn {
+                continue;
+            }
+            // ADD Xbr, Xbase, Xoff, LSL #sh (shifted reg 64-bit: 0x8B00_0000 mask 0xFF20_0000)
+            if (w & 0xFF20_0000) == 0x8B00_0000 {
+                let r_a = ((w >> 5) & 0x1F) as usize;
+                let r_b = ((w >> 16) & 0x1F) as usize;
+                let sh = ((w >> 10) & 0x3F) as u8;
+                let r_base = if r_b == rd_off {
+                    shift = sh;
+                    r_a
+                } else if r_a == rd_off && sh == 0 {
+                    shift = 0;
+                    r_b
+                } else {
+                    continue;
+                };
+                base_va = if r_base == rn_tbl {
+                    table_va
+                } else {
+                    resolve_reg_addr_back(f_start, insns, k, r_base)?
+                };
+                found_add = true;
+                break;
+            }
+            // ADD Xbr, Xbase, Woff/Xoff, (UXT*|SXT*) #sh (extended reg 64-bit: 0x8B20_0000 mask 0xFF20_0000)
+            if (w & 0xFF20_0000) == 0x8B20_0000 {
+                let r_base = ((w >> 5) & 0x1F) as usize;
+                let r_ext = ((w >> 16) & 0x1F) as usize;
+                if r_ext == rd_off {
+                    let opt = (w >> 13) & 7;
+                    shift = ((w >> 10) & 7) as u8;
+                    if opt >= 4 {
+                        // SXTB/SXTH/SXTW/SXTX forces signed interpretation!
+                    }
+                    base_va = if r_base == rn_tbl {
+                        table_va
+                    } else {
+                        resolve_reg_addr_back(f_start, insns, k, r_base)?
+                    };
+                    found_add = true;
+                    break;
+                }
+            }
+        }
+        if !found_add {
+            if elsize == 8 && rd_off == br_rn {
+                direct_ptr64 = true;
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Also check if extended ADD used signed extension even when load was unsigned LDRB/LDRH
+    let mut ext_signed = is_signed;
+    for k in (ld_idx + 1)..br_idx {
+        let w = insns[k];
+        if (w & 0xFF20_0000) == 0x8B20_0000 && ((w & 0x1F) as usize) == br_rn {
+            let opt = (w >> 13) & 7;
+            if opt >= 4 {
+                ext_signed = true;
+            }
+        }
+    }
+
+    if tbl_off + ncases * (elsize as usize) > elf.data.len() {
+        return None;
+    }
+
+    let mut targets = Vec::with_capacity(ncases);
+    let mut in_func_cnt = 0usize;
+    for c in 0..ncases {
+        let eo = tbl_off + c * (elsize as usize);
+        let cand = if direct_ptr64 {
+            elf.read_ptr_resolved(table_va + (c as u64) * 8)
+        } else {
+            let delta: i64 = match (elsize, ext_signed) {
+                (1, false) => elf.data[eo] as i64,
+                (1, true) => (elf.data[eo] as i8) as i64,
+                (2, false) => u16::from_le_bytes([elf.data[eo], elf.data[eo + 1]]) as i64,
+                (2, true) => i16::from_le_bytes([elf.data[eo], elf.data[eo + 1]]) as i64,
+                (4, false) => r_u32(&elf.data, eo) as i64,
+                (4, true) => (r_u32(&elf.data, eo) as i32) as i64,
+                (8, _) => i64::from_le_bytes(elf.data[eo..eo + 8].try_into().ok()?),
+                _ => return None,
+            };
+            (base_va as i64).wrapping_add(delta << shift) as u64
+        };
+        if (cand & 3) != 0 || !is_text_range(elf, cand) {
+            return None;
+        }
+        if cand >= f_start && cand < f_end {
+            in_func_cnt += 1;
+        }
+        targets.push(cand);
+    }
+
+    if in_func_cnt * 2 < ncases {
+        return None;
+    }
+
+    Some(SwitchTableInfo {
+        br_va,
+        start_ea,
+        table_va,
+        base_va,
+        ncases,
+        elsize,
+        is_signed: ext_signed,
+        shift,
+        default_va,
+        targets,
+    })
 }
 
 /// Pure-Rust static constant propagation solver for BINOBF (`CSEL; LDR; ADD/SUB; BR` /
@@ -322,6 +555,7 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
     let mut total_br = 0usize;
     let mut funcs_with_br = 0usize;
     let mut resolved: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut switch_tables: Vec<SwitchTableInfo> = Vec::new();
     let mut patch_quads: Vec<(u64, u32, u64, u64)> = Vec::new();
     let mut patch_binobf_triples: Vec<(u64, u64)> = Vec::new();
     let mut patch_triples_jpt: Vec<(u64, u32, u64, u64)> = Vec::new();
@@ -687,8 +921,22 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                     patch_jpt_pairs.push((pc - 4, tgts[0]));
                                 }
                                 resolved.insert(pc, tgts);
+                                matched = true;
                             }
                         }
+                    }
+                }
+                // Case 3: Multi-way compiler `switch` jump tables (byte/half/word relative or 64-bit pointer tables)
+                if !matched {
+                    if let Some(sw) = try_solve_compiler_switch(elf, f.start, f.end, &insns, i, rn) {
+                        let mut uniq = Vec::new();
+                        for &t in &sw.targets {
+                            if !uniq.contains(&t) {
+                                uniq.push(t);
+                            }
+                        }
+                        resolved.insert(pc, uniq);
+                        switch_tables.push(sw);
                     }
                 }
             } else if (insn & 0xFC00_0000) == 0x9400_0000 || (insn & 0xFFFF_FC1F) == 0xD63F_0000 {
@@ -722,11 +970,43 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
         funcs_with_br,
         total_br,
         resolved,
+        switch_tables,
         patch_quads,
         patch_binobf_triples,
         patch_triples_jpt,
         patch_jpt_pairs,
     }
+}
+
+pub fn emit_ida_switch_info_py(switches: &[SwitchTableInfo]) -> String {
+    if switches.is_empty() {
+        return String::new();
+    }
+    let mut py = String::from(
+        "\n# Multi-way switch_info_t reconstruction for Hex-Rays F5\nimport ida_nalt, ida_funcs\nSWITCHES = [\n",
+    );
+    for sw in switches {
+        let def_s = sw
+            .default_va
+            .map(|d| format!("0x{:08x}", d))
+            .unwrap_or_else(|| "0".into());
+        py.push_str(&format!(
+            "    (0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, {}, {}, {}, {}, {}),\n",
+            sw.br_va,
+            sw.start_ea,
+            sw.table_va,
+            sw.base_va,
+            sw.ncases,
+            sw.elsize,
+            if sw.is_signed { "True" } else { "False" },
+            sw.shift,
+            def_s
+        ));
+    }
+    py.push_str(
+        "]\nsw_ok = 0\nfor br_ea, st_ea, tbl_ea, base_ea, ncases, elsz, is_sig, sh, def_ea in SWITCHES:\n    si = ida_nalt.switch_info_t()\n    si.jumps = tbl_ea\n    si.ncases = ncases\n    si.lowcase = 0\n    si.startea = st_ea\n    if def_ea:\n        si.defjump = def_ea\n    flags = ida_nalt.SWI_DEFAULT\n    if base_ea:\n        si.elbase = base_ea\n        flags |= ida_nalt.SWI_ELBASE\n    if is_sig:\n        flags |= ida_nalt.SWI_SIGNED\n    si.flags = flags\n    si.set_jtable_element_size(elsz)\n    si.set_shift(sh)\n    ida_nalt.set_switch_info(br_ea, si)\n    sw_ok += 1\nprint(f'Configured {sw_ok} multi-way switch_info_t descriptors')\n",
+    );
+    py
 }
 
 pub fn apply_indirect_patches(elf: &Elf64, res: &IndirectSolveResult, buf: &mut [u8]) -> usize {
@@ -815,6 +1095,7 @@ pub fn run_binobf_recover(
         md.push_str(&format!("- 总 `BR` 站点：**{}**\n", res.total_br));
         md.push_str(&format!("- 成功还原 `BR` 站点：**{}**（**{:.2}%**）\n", res.resolved.len(), pct));
         md.push_str(&format!("- 恢复 `BR -> Target` 总边数：**{}**\n", total_edges));
+        md.push_str(&format!("- 恢复多路 `switch` 跳表数：**{}**\n", res.switch_tables.len()));
         md.push_str(&format!("- 可原位补丁 BINOBF 四元组：**{}**\n", res.patch_quads.len()));
         md.push_str(&format!("- 可原位补丁 BINOBF 无条件三元组：**{}**\n", res.patch_binobf_triples.len()));
         md.push_str(&format!("- 可原位补丁 JPT 三元组：**{}**\n", res.patch_triples_jpt.len()));
@@ -835,8 +1116,8 @@ pub fn run_binobf_recover(
         );
     } else {
         println!(
-            "BINOBF/JPT recover: {}/{} BR sites ({:.2}%), {} edges, quads={}, btriples={}, jtriples={}, jpairs={}",
-            res.resolved.len(), res.total_br, pct, total_edges,
+            "BINOBF/JPT recover: {}/{} BR sites ({:.2}%), {} edges, switches={}, quads={}, btriples={}, jtriples={}, jpairs={}",
+            res.resolved.len(), res.total_br, pct, total_edges, res.switch_tables.len(),
             res.patch_quads.len(), res.patch_binobf_triples.len(), res.patch_triples_jpt.len(), res.patch_jpt_pairs.len()
         );
     }
@@ -848,6 +1129,7 @@ pub fn run_binobf_recover(
             py.push_str(&format!("    0x{:08x}: [{}],\n", br, s));
         }
         py.push_str("}\nn = 0\nfor br, tgts in EDGES.items():\n    idc.set_cmt(br, 'IND_BR -> ' + ', '.join(f'0x{t:08x}' for t in tgts), 0)\n    for t in tgts:\n        ida_xref.add_cref(br, t, ida_xref.fl_JN | ida_xref.XREF_USER)\n        n += 1\nprint(f'Applied {n} xrefs across {len(EDGES)} BR sites')\n");
-        crate::write_out(Some(ip), &py, &format!("Wrote IDA apply script ({} sites) -> {}", res.resolved.len(), ip));
+        py.push_str(&emit_ida_switch_info_py(&res.switch_tables));
+        crate::write_out(Some(ip), &py, &format!("Wrote IDA apply script ({} sites, {} switches) -> {}", res.resolved.len(), res.switch_tables.len(), ip));
     }
 }
