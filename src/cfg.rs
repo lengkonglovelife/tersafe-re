@@ -6,8 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Debug, Clone)]
 pub enum Edge {
     Uncond(u64),
-    Cond { cond: String, target: u64, fallthrough: u64 },
-    IndirectBr { #[allow(dead_code)] reg: usize, #[allow(dead_code)] jpt_base: Option<u64>, targets: Vec<u64> },
+    Cond {
+        cond: String,
+        target: u64,
+        fallthrough: u64,
+    },
+    IndirectBr {
+        #[allow(dead_code)]
+        reg: usize,
+        #[allow(dead_code)]
+        jpt_base: Option<u64>,
+        targets: Vec<u64>,
+    },
     Ret,
 }
 
@@ -86,7 +96,7 @@ fn decode_branch(pc: u64, ins: u32) -> Option<Edge> {
         let reg = ins & 31;
         let prefix = if (ins >> 31) != 0 { "X" } else { "W" };
         return Some(Edge::Cond {
-            cond: format!("{}{}==0", if is_nz { "!" } else { "" }, format!("{}{}", prefix, reg)),
+            cond: format!("{}{}{}==0", if is_nz { "!" } else { "" }, prefix, reg),
             target: (pc as i64 + imm * 4) as u64,
             fallthrough: pc + 4,
         });
@@ -155,7 +165,11 @@ pub fn build_blocks(
                         leaders.insert(t);
                     }
                 }
-                Edge::Cond { target, fallthrough, .. } => {
+                Edge::Cond {
+                    target,
+                    fallthrough,
+                    ..
+                } => {
                     if target >= f.start && target < f.end {
                         leaders.insert(target);
                     }
@@ -204,7 +218,10 @@ pub fn build_blocks(
 
             // String ref check
             let s_idx = dec_refs.partition_point(|r| r.call_va < pc);
-            if s_idx < dec_refs.len() && dec_refs[s_idx].call_va == pc && dec_refs[s_idx].checksum_ok {
+            if s_idx < dec_refs.len()
+                && dec_refs[s_idx].call_va == pc
+                && dec_refs[s_idx].checksum_ok
+            {
                 let clean: String = dec_refs[s_idx]
                     .text
                     .chars()
@@ -299,7 +316,12 @@ pub fn build_blocks(
             }
 
             if let Some(mut e) = decode_branch(pc, ins) {
-                if let Edge::IndirectBr { ref mut jpt_base, ref mut targets, .. } = e {
+                if let Edge::IndirectBr {
+                    ref mut jpt_base,
+                    ref mut targets,
+                    ..
+                } = e
+                {
                     *jpt_base = jpt_base_found;
                     if let Some(jb) = jpt_base_found {
                         for slot in 0..64u64 {
@@ -357,11 +379,20 @@ pub fn build_blocks(
     let mut changed = true;
     while changed {
         changed = false;
-        let disp_set: BTreeSet<u64> = blocks.iter().filter(|(_, b)| b.is_dispatcher).map(|(&k, _)| k).collect();
+        let disp_set: BTreeSet<u64> = blocks
+            .iter()
+            .filter(|(_, b)| b.is_dispatcher)
+            .map(|(&k, _)| k)
+            .collect();
         let keys: Vec<u64> = blocks.keys().copied().collect();
         for k in keys {
             let b = &blocks[&k];
-            if b.is_dispatcher || k == f.start || !b.calls.is_empty() || b.svcs > 0 || !b.str_literals.is_empty() {
+            if b.is_dispatcher
+                || k == f.start
+                || !b.calls.is_empty()
+                || b.svcs > 0
+                || !b.str_literals.is_empty()
+            {
                 continue;
             }
             if !b.writes_state.is_empty() || b.csel_states.is_some() {
@@ -369,14 +400,18 @@ pub fn build_blocks(
             }
             let pure_disp_target = match &b.edge {
                 Some(Edge::Uncond(t)) => disp_set.contains(t),
-                Some(Edge::Cond { target, fallthrough, .. }) => {
-                    disp_set.contains(target) && disp_set.contains(fallthrough)
-                }
+                Some(Edge::Cond {
+                    target,
+                    fallthrough,
+                    ..
+                }) => disp_set.contains(target) && disp_set.contains(fallthrough),
                 _ => false,
             };
             if pure_disp_target && b.insns.len() <= 6 {
-                blocks.get_mut(&k).unwrap().is_dispatcher = true;
-                changed = true;
+                if let Some(bm) = blocks.get_mut(&k) {
+                    bm.is_dispatcher = true;
+                    changed = true;
+                }
             }
         }
     }
@@ -384,7 +419,11 @@ pub fn build_blocks(
     blocks
 }
 
-fn simulate_dispatch(blocks: &BTreeMap<u64, BasicBlock>, dispatch_entry: u64, state: i32) -> Option<u64> {
+fn simulate_dispatch(
+    blocks: &BTreeMap<u64, BasicBlock>,
+    dispatch_entry: u64,
+    state: i32,
+) -> Option<u64> {
     let mut cur = dispatch_entry;
     let mut steps = 0usize;
     let mut active_cmp: Option<i32> = None;
@@ -404,10 +443,18 @@ fn simulate_dispatch(blocks: &BTreeMap<u64, BasicBlock>, dispatch_entry: u64, st
         }
         match &bb.edge {
             Some(Edge::Uncond(t)) => cur = *t,
-            Some(Edge::Cond { cond, target, fallthrough }) => {
+            Some(Edge::Cond {
+                cond,
+                target,
+                fallthrough,
+            }) => {
                 // If this tiny node holds no CMP of its own, only NE back-edge vs fallthrough
                 let next = if let Some(c) = active_cmp {
-                    if eval_cond_cmp(cond, state, c) { *target } else { *fallthrough }
+                    if eval_cond_cmp(cond, state, c) {
+                        *target
+                    } else {
+                        *fallthrough
+                    }
                 } else {
                     *fallthrough
                 };
@@ -425,10 +472,11 @@ pub fn deflatten_to_reports(
     plt_map: &BTreeMap<u64, String>,
     dec_refs: &[DecryptedRef],
 ) -> (String, String) {
-    let f = elf
-        .find_func_by_va(va)
-        .cloned()
-        .unwrap_or(FdeFunc { start: va, end: va + 0x400, size: 0x400 });
+    let f = elf.find_func_by_va(va).cloned().unwrap_or(FdeFunc {
+        start: va,
+        end: va + 0x400,
+        size: 0x400,
+    });
     let prof = profile_func(elf, &f, plt_map, dec_refs);
     let blocks = build_blocks(elf, &f, plt_map, dec_refs);
 
@@ -442,11 +490,19 @@ pub fn deflatten_to_reports(
             Some(Edge::Uncond(t)) if blocks.get(t).map(|x| x.is_dispatcher).unwrap_or(false) => {
                 *disp_in_deg.entry(*t).or_insert(0) += 1;
             }
-            Some(Edge::Cond { target, fallthrough, .. }) => {
+            Some(Edge::Cond {
+                target,
+                fallthrough,
+                ..
+            }) => {
                 if blocks.get(target).map(|x| x.is_dispatcher).unwrap_or(false) {
                     *disp_in_deg.entry(*target).or_insert(0) += 1;
                 }
-                if blocks.get(fallthrough).map(|x| x.is_dispatcher).unwrap_or(false) {
+                if blocks
+                    .get(fallthrough)
+                    .map(|x| x.is_dispatcher)
+                    .unwrap_or(false)
+                {
                     *disp_in_deg.entry(*fallthrough).or_insert(0) += 1;
                 }
             }
@@ -468,10 +524,22 @@ pub fn deflatten_to_reports(
          DEFLATTENED CFG & PSEUDO-IR: {} @ 0x{:08x}..0x{:08x} ({} B)\n\
          Tag: {} | Raw BBs: {} (Dispatchers: {}, Business: {}) | BR: {} | SVC: {}\n\
          ====================================================================\n\n",
-        fname, f.start, f.end, f.size, prof.tag, blocks.len(), disp_count, biz_blocks.len(), prof.br_count, prof.svc_count
+        fname,
+        f.start,
+        f.end,
+        f.size,
+        prof.tag,
+        blocks.len(),
+        disp_count,
+        biz_blocks.len(),
+        prof.br_count,
+        prof.svc_count
     ));
 
-    dot.push_str(&format!("digraph \"{}_{:08x}\" {{\n  node [shape=box, fontname=\"Consolas\", fontsize=10];\n", fname, f.start));
+    dot.push_str(&format!(
+        "digraph \"{}_{:08x}\" {{\n  node [shape=box, fontname=\"Consolas\", fontsize=10];\n",
+        fname, f.start
+    ));
 
     // Reconstruct edges for every business block via symbolic state dispatch or direct/indirect branch
     let mut resolved_count = 0usize;
@@ -518,9 +586,16 @@ pub fn deflatten_to_reports(
                     succs.push(("next".to_string(), *t));
                 }
             }
-            Some(Edge::Cond { cond, target, fallthrough }) => {
+            Some(Edge::Cond {
+                cond,
+                target,
+                fallthrough,
+            }) => {
                 let t_is_disp = blocks.get(target).map(|x| x.is_dispatcher).unwrap_or(false);
-                let f_is_disp = blocks.get(fallthrough).map(|x| x.is_dispatcher).unwrap_or(false);
+                let f_is_disp = blocks
+                    .get(fallthrough)
+                    .map(|x| x.is_dispatcher)
+                    .unwrap_or(false);
                 if t_is_disp || f_is_disp {
                     let disp_entry = if t_is_disp { *target } else { *fallthrough };
                     if let Some((c2, ts, fs)) = &b.csel_states {
@@ -587,7 +662,11 @@ pub fn deflatten_to_reports(
         // Also if ENTRY block itself had no explicit branch, fall through into block immediately after b.end
         if b.start == f.start && succs.is_empty() {
             if let Some((&next_va, _)) = blocks.range((b.end)..).next() {
-                if blocks.get(&next_va).map(|x| x.is_dispatcher).unwrap_or(false) {
+                if blocks
+                    .get(&next_va)
+                    .map(|x| x.is_dispatcher)
+                    .unwrap_or(false)
+                {
                     if let Some((cond, ts, fs)) = &b.csel_states {
                         total_biz_edges += 2;
                         if let Some(tt) = simulate_dispatch(&blocks, next_va, *ts) {
@@ -644,10 +723,19 @@ pub fn deflatten_to_reports(
         }
         let succs = block_succs.get(addr).cloned().unwrap_or_default();
         let entry_mark = if *addr == f.start { " [ENTRY]" } else { "" };
-        let ret_mark = if matches!(b.edge, Some(Edge::Ret)) { " [RET]" } else { "" };
+        let ret_mark = if matches!(b.edge, Some(Edge::Ret)) {
+            " [RET]"
+        } else {
+            ""
+        };
         txt.push_str(&format!(
             "BB_0x{:08x}{} (0x{:08x}..0x{:08x}, {} insns){}\n",
-            b.start, entry_mark, b.start, b.end, b.insns.len(), ret_mark
+            b.start,
+            entry_mark,
+            b.start,
+            b.end,
+            b.insns.len(),
+            ret_mark
         ));
         for c in &b.calls {
             txt.push_str(&format!("  CALL  {}\n", c));
@@ -660,7 +748,12 @@ pub fn deflatten_to_reports(
         }
         for (lbl, tgt) in &succs {
             txt.push_str(&format!("  -> {} => BB_0x{:08x}\n", lbl, tgt));
-            dot.push_str(&format!("  \"0x{:08x}\" -> \"0x{:08x}\" [label=\"{}\"];\n", b.start, tgt, lbl.replace('"', "\\\"")));
+            dot.push_str(&format!(
+                "  \"0x{:08x}\" -> \"0x{:08x}\" [label=\"{}\"];\n",
+                b.start,
+                tgt,
+                lbl.replace('"', "\\\"")
+            ));
         }
         if succs.is_empty() && matches!(b.edge, Some(Edge::Ret)) {
             txt.push_str("  -> RETURN\n");
@@ -677,9 +770,48 @@ pub fn deflatten_to_reports(
         if matches!(b.edge, Some(Edge::Ret)) {
             label_parts.push("RET".to_string());
         }
-        dot.push_str(&format!("  \"0x{:08x}\" [label=\"{}\"];\n", b.start, label_parts.join("\\n")));
+        dot.push_str(&format!(
+            "  \"0x{:08x}\" [label=\"{}\"];\n",
+            b.start,
+            label_parts.join("\\n")
+        ));
     }
 
     dot.push_str("}\n");
     (txt, dot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deflatten_to_reports_recovers_cfg_and_emits_dot() {
+        let mut code = Vec::new();
+        // Entry 0x1000: STP x29, x30, [sp, #-16]!; MOV w8, #1; B 0x100c (disp)
+        // Disp  0x100c: CMP w8, #1; B.EQ 0x101c; CMP w8, #2; B.EQ 0x1028
+        // B1    0x101c: MOV w0, #7; MOV w8, #2; B 0x100c
+        // B2    0x1028: LDP x29, x30, [sp], #16; RET
+        for w in [
+            0xA9BF_7BFDu32,
+            0x5280_0028,
+            0x1400_0001,
+            0x7100_051F,
+            0x5400_0060,
+            0x7100_091F,
+            0x5400_0060,
+            0x5280_00E0,
+            0x5280_0048,
+            0x17FF_FFFB,
+            0xA8C1_7BFD,
+            0xD65F_03C0,
+        ] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = Elf64::from_raw_arm64(code, 0x1000).unwrap();
+        let (txt, dot) = deflatten_to_reports(&elf, 0x1000, &BTreeMap::new(), &[]);
+        assert!(txt.contains("0x00001000"));
+        assert!(dot.starts_with("digraph "));
+        assert!(dot.contains("0x00001028"));
+    }
 }

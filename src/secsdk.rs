@@ -176,7 +176,12 @@ fn decode_bl_target(pc: u64, insn: u32) -> Option<u64> {
     None
 }
 
-fn classify_handler(elf: &Elf64, handler_va: u64, dispatch_va: u64, plt_map: &BTreeMap<u64, String>) -> (Vec<String>, &'static str, &'static str) {
+fn classify_handler(
+    elf: &Elf64,
+    handler_va: u64,
+    dispatch_va: u64,
+    plt_map: &BTreeMap<u64, String>,
+) -> (Vec<String>, &'static str, &'static str) {
     let mut calls = Vec::new();
     let mut has_blr = false;
     let mut has_float = false;
@@ -261,13 +266,25 @@ fn classify_handler(elf: &Elf64, handler_va: u64, dispatch_va: u64, plt_map: &BT
     let (cat, dalvik) = if is_0x307f8 {
         ("REG_FIELD_SLOT_LOAD", "move / const-slot (shared stub)")
     } else if cjoined.contains("dexGetMethodId") {
-        ("INVOKE_METHOD", "invoke-virtual/super/direct/static/interface")
+        (
+            "INVOKE_METHOD",
+            "invoke-virtual/super/direct/static/interface",
+        )
     } else if cjoined.contains("dexGetFieldId") && has_strstr {
-        ("FIELD_ACCESS_PKG_GUARD", "iget/iput/sget/sput (with package check)")
+        (
+            "FIELD_ACCESS_PKG_GUARD",
+            "iget/iput/sget/sput (with package check)",
+        )
     } else if cjoined.contains("dexGetFieldId") {
-        ("FIELD_ACCESS", "iget/iput/sget/sput (-wide/-object/-boolean)")
+        (
+            "FIELD_ACCESS",
+            "iget/iput/sget/sput (-wide/-object/-boolean)",
+        )
     } else if cjoined.contains("dexGetTypeId") || cjoined.contains("check_cast") {
-        ("TYPE_CHECK_CONST_CLASS", "const-class / check-cast / instance-of")
+        (
+            "TYPE_CHECK_CONST_CLASS",
+            "const-class / check-cast / instance-of",
+        )
     } else if cjoined.contains("dexGetStringId") {
         ("CONST_STRING", "const-string / const-string-jumbo")
     } else if cjoined.contains("vmp_switch_binary_search") {
@@ -281,25 +298,40 @@ fn classify_handler(elf: &Elf64, handler_va: u64, dispatch_va: u64, plt_map: &BT
     } else if has_new_arr {
         ("ARRAY_ALLOC", "new-array / filled-new-array")
     } else if cjoined.contains("scan_ref_table") {
-        ("MONITOR_OR_REF_CHECK", "monitor-enter / monitor-exit / ref-guard")
+        (
+            "MONITOR_OR_REF_CHECK",
+            "monitor-enter / monitor-exit / ref-guard",
+        )
     } else if cjoined.contains("throw_") {
         ("THROW_EXC", "throw NPE / ArithmeticException")
     } else if cjoined.contains("free_frame") || cjoined.contains("release_frame") {
-        ("RETURN_EXIT", "return-void / return / return-wide / return-object")
+        (
+            "RETURN_EXIT",
+            "return-void / return / return-wide / return-object",
+        )
     } else if cjoined.contains("new_instance") {
         ("NEW_INSTANCE", "new-instance")
     } else if cjoined.contains("store_local_ref") {
         ("OBJ_REF_OP", "move-object / aget-object / aput-object")
     } else if has_blr {
-        ("JNI_ARRAY_ELEM_OR_LEN", "aget/aput/array-length (JNI env vtable)")
+        (
+            "JNI_ARRAY_ELEM_OR_LEN",
+            "aget/aput/array-length (JNI env vtable)",
+        )
     } else if has_float {
-        ("FLOAT_DOUBLE_ALU_CMP", "add/sub/mul/div/cmp/to-float/double")
+        (
+            "FLOAT_DOUBLE_ALU_CMP",
+            "add/sub/mul/div/cmp/to-float/double",
+        )
     } else if has_div_mul {
         ("INT_LONG_MUL_DIV", "mul/div-int/long (+2addr/lit)")
     } else if has_cond_branch {
         ("COND_BRANCH", "if-eq/ne/lt/ge/gt/le / if-*z")
     } else if has_shift {
-        ("BITSHIFT_OR_CONVERT", "shl/shr/ushr / int-to-byte/char/short")
+        (
+            "BITSHIFT_OR_CONVERT",
+            "shl/shr/ushr / int-to-byte/char/short",
+        )
     } else if has_subword {
         ("SUBWORD_OR_CONST", "const/4/16/high16 / move / subword")
     } else {
@@ -331,11 +363,16 @@ pub fn run_secsdk_vmp(
     jtable_opt: Option<u64>,
     funcs_out: Option<&str>,
     report_out: Option<&str>,
-) {
+) -> Result<(), String> {
     let plt_map = find_plt_targets(elf);
     let xor_strs = scan_xor18_strings(elf);
     let (jtable_va, interp_va) = match jtable_opt {
-        Some(v) => (v, elf.find_func_by_va(v).map(|f| f.start).unwrap_or(0x0003044c)),
+        Some(v) => (
+            v,
+            elf.find_func_by_va(v)
+                .map(|f| f.start)
+                .unwrap_or(0x0003044c),
+        ),
         None => find_256_switch_jtable(elf).unwrap_or((0x00048b30, 0x0003044c)),
     };
 
@@ -347,7 +384,9 @@ pub fn run_secsdk_vmp(
         if let Some(interp_off) = elf.va_to_offset(interp_va) {
             // Find exact BR Xn in first 0x400 bytes of InterpretInternal
             for d in (0..0x400).step_by(4) {
-                if interp_off + d + 4 <= elf.data.len() && (r_u32(&elf.data, interp_off + d) & 0xFFFF_FC1F) == 0xD61F_0000 {
+                if interp_off + d + 4 <= elf.data.len()
+                    && (r_u32(&elf.data, interp_off + d) & 0xFFFF_FC1F) == 0xD61F_0000
+                {
                     dispatch_va = interp_va + d as u64;
                     break;
                 }
@@ -372,11 +411,23 @@ pub fn run_secsdk_vmp(
     }
 
     // Build complete named functions list: .dynsym defined + reconstructed semantic names + .init_array + .dynsym imports
-    let mut defined_syms: Vec<_> = elf.symbols.iter().filter(|s| s.shndx != 0 && s.value != 0 && s.sym_type == 2).collect();
+    let mut defined_syms: Vec<_> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.shndx != 0 && s.value != 0 && s.sym_type == 2)
+        .collect();
     defined_syms.sort_by_key(|s| (s.value, s.name.clone()));
-    let mut obj_syms: Vec<_> = elf.symbols.iter().filter(|s| s.shndx != 0 && s.value != 0 && s.sym_type != 2).collect();
+    let mut obj_syms: Vec<_> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.shndx != 0 && s.value != 0 && s.sym_type != 2)
+        .collect();
     obj_syms.sort_by_key(|s| (s.value, s.name.clone()));
-    let mut import_syms: Vec<_> = elf.symbols.iter().filter(|s| s.shndx == 0 || s.value == 0).collect();
+    let mut import_syms: Vec<_> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.shndx == 0 || s.value == 0)
+        .collect();
     import_syms.sort_by(|a, b| a.name.cmp(&b.name));
 
     let inits = elf.parse_init_array();
@@ -446,7 +497,10 @@ pub fn run_secsdk_vmp(
 
     if let Some(f_path) = funcs_out {
         let mut md = String::new();
-        md.push_str(&format!("# `{}` 全部命名函数与符号清单（含反虚拟化重建）\n\n", elf_name));
+        md.push_str(&format!(
+            "# `{}` 全部命名函数与符号清单（含反虚拟化重建）\n\n",
+            elf_name
+        ));
         md.push_str(&format!(
             "- `.dynsym`/`.symtab` 导出函数：**{}** 个（含 `.cd*` 混淆内部名与 STLport/Unwind 运行时）\n- `.dynsym` 导入符号：**{}** 个\n- `.eh_frame` FDE 实存函数：**{}** 个\n- 逆向还原关键内部命名符号：**{}** 个\n- `.init_array` 构造器：**{}** 个\n\n---\n\n",
             defined_syms.len(), import_syms.len(), elf.fdes.len(), reconstructed.len(), inits.len()
@@ -458,13 +512,23 @@ pub fn run_secsdk_vmp(
             let fde = elf.find_func_by_va(va).cloned().unwrap_or(FdeFunc {
                 start: va,
                 end: va,
-                size: defined_syms.iter().find(|s| s.value == va).map(|s| s.size).unwrap_or(0),
+                size: defined_syms
+                    .iter()
+                    .find(|s| s.value == va)
+                    .map(|s| s.size)
+                    .unwrap_or(0),
             });
             let prof = profile_func(elf, &fde, &plt_map, &[]);
-            md.push_str(&format!("| `0x{:08x}` | {} | `{}` | `{}` | {} |\n", va, fde.size, prof.tag, nm, desc));
+            md.push_str(&format!(
+                "| `0x{:08x}` | {} | `{}` | `{}` | {} |\n",
+                va, fde.size, prof.tag, nm, desc
+            ));
         }
 
-        md.push_str(&format!("\n---\n\n## 二、全部 ELF 已命名导出函数（{} 个）\n\n", defined_syms.len()));
+        md.push_str(&format!(
+            "\n---\n\n## 二、全部 ELF 已命名导出函数（{} 个）\n\n",
+            defined_syms.len()
+        ));
         md.push_str("| # | VA | Size (B) | Bind | 保护标签 | 还原别名 | ELF 原始符号名 |\n|---:|---|---:|---|---|---|---|\n");
         for (i, s) in defined_syms.iter().enumerate() {
             let fde = elf.find_func_by_va(s.value).cloned().unwrap_or(FdeFunc {
@@ -473,36 +537,75 @@ pub fn run_secsdk_vmp(
                 size: s.size,
             });
             let tag = profile_func(elf, &fde, &plt_map, &[]).tag;
-            let alias = reconstructed.get(&s.value).map(|x| format!("`{}`", x.0)).unwrap_or_else(|| "—".into());
-            md.push_str(&format!("| {} | `0x{:08x}` | {} | {} | `{}` | {} | `{}` |\n", i + 1, s.value, s.size, bind_str(s.bind), tag, alias, s.name));
+            let alias = reconstructed
+                .get(&s.value)
+                .map(|x| format!("`{}`", x.0))
+                .unwrap_or_else(|| "—".into());
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | {} | {} | `{}` | {} | `{}` |\n",
+                i + 1,
+                s.value,
+                s.size,
+                bind_str(s.bind),
+                tag,
+                alias,
+                s.name
+            ));
         }
 
         md.push_str("\n---\n\n## 三、`.init_array` 构造器与动态 `RegisterNatives` 绑定表\n\n");
         md.push_str("### 3.1 `.init_array`（7 项）\n\n| # | Slot VA | Target VA | Size (B) | 保护标签 | 还原命名 |\n|---:|---|---|---:|---|---|\n");
         for (i, &(slot, tgt)) in inits.iter().enumerate() {
-            let fde = elf.find_func_by_va(tgt).cloned().unwrap_or(FdeFunc { start: tgt, end: tgt + 4, size: 4 });
+            let fde = elf.find_func_by_va(tgt).cloned().unwrap_or(FdeFunc {
+                start: tgt,
+                end: tgt + 4,
+                size: 4,
+            });
             let tag = profile_func(elf, &fde, &plt_map, &[]).tag;
             let nm = reconstructed.get(&tgt).map(|x| x.0).unwrap_or("—");
-            md.push_str(&format!("| {} | `0x{:08x}` | `0x{:08x}` | {} | `{}` | `{}` |\n", i, slot, tgt, fde.size, tag, nm));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | `0x{:08x}` | {} | `{}` | `{}` |\n",
+                i, slot, tgt, fde.size, tag, nm
+            ));
         }
         md.push_str("\n### 3.2 `JNI_OnLoad` 动态注册表 (`off_620C0`, 1 项)\n\n| Java 类名 | 方法名 | 签名 | Native 实现 VA | 还原名称 |\n|---|---|---|---|---|\n");
         md.push_str("| `com/netease/nis/sdkwrapper/Utils` | `rL` | `([Ljava/lang/Object;)Ljava/lang/Object;` | `0x0000addc` | `Java_com_netease_nis_sdkwrapper_Utils_rL_stub -> Utils_rL_native_dispatcher (0xfcfc) -> InterpretInternal (0x3044c)` |\n");
 
-        md.push_str(&format!("\n---\n\n## 四、全部 ELF 导出数据对象与 `.dynsym` 导入符号（{} + {} 个）\n\n", obj_syms.len(), import_syms.len()));
+        md.push_str(&format!(
+            "\n---\n\n## 四、全部 ELF 导出数据对象与 `.dynsym` 导入符号（{} + {} 个）\n\n",
+            obj_syms.len(),
+            import_syms.len()
+        ));
         md.push_str("### 4.1 导出数据对象（前/全量）\n\n| # | VA | Size | Bind | Name |\n|---:|---|---:|---|---|\n");
         for (i, s) in obj_syms.iter().enumerate() {
-            md.push_str(&format!("| {} | `0x{:08x}` | {} | {} | `{}` |\n", i + 1, s.value, s.size, bind_str(s.bind), s.name));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | {} | {} | `{}` |\n",
+                i + 1,
+                s.value,
+                s.size,
+                bind_str(s.bind),
+                s.name
+            ));
         }
-        md.push_str("\n### 4.2 `.dynsym` 导入符号（58 个）\n\n| # | PLT VA | 符号名 |\n|---:|---|---|\n");
+        md.push_str(
+            "\n### 4.2 `.dynsym` 导入符号（58 个）\n\n| # | PLT VA | 符号名 |\n|---:|---|---|\n",
+        );
         let mut sym_to_plt: BTreeMap<&str, u64> = BTreeMap::new();
         for (&pva, nm) in &plt_map {
             sym_to_plt.insert(nm.as_str(), pva);
         }
         for (i, s) in import_syms.iter().enumerate() {
-            let pstr = sym_to_plt.get(s.name.as_str()).map(|v| format!("`0x{:08x}`", v)).unwrap_or_else(|| "—".into());
+            let pstr = sym_to_plt
+                .get(s.name.as_str())
+                .map(|v| format!("`0x{:08x}`", v))
+                .unwrap_or_else(|| "—".into());
             md.push_str(&format!("| {} | {} | `{}` |\n", i + 1, pstr, s.name));
         }
-        crate::write_out(Some(f_path), &md, &format!("Wrote secsdk named functions list -> {}", f_path));
+        crate::cli::write_out_checked(
+            Some(f_path),
+            &md,
+            &format!("Wrote secsdk named functions list -> {}", f_path),
+        )?;
     }
 
     // Build VMP devirtualization report
@@ -518,7 +621,10 @@ pub fn run_secsdk_vmp(
     rep.push_str("| VA | 节区 | 解密明文 |\n|---|---|---|\n");
     for x in &xor_strs {
         let esc = x.text.replace('|', "\\|").replace('\n', "\\n");
-        rep.push_str(&format!("| `0x{:08x}` | `{}` | `{}` |\n", x.va, x.section, esc));
+        rep.push_str(&format!(
+            "| `0x{:08x}` | `{}` | `{}` |\n",
+            x.va, x.section, esc
+        ));
     }
 
     // Extract the specific asset mapping strings at 0x622ff & 0x6230a
@@ -533,7 +639,10 @@ pub fn run_secsdk_vmp(
 
     rep.push_str("## 三、`Utils.rL(Object[])` 调用链与虚拟栈帧结构\n\n```text\nJava: Utils.rL([ this_or_receiver, arg1, ..., argK, sep_start_id, sep_end_id ])\n  └─> 0x0000addc (sub_ADDC stub)\n       └─> 0x0000fcfc (Utils_rL_native_dispatcher)\n            ├─ 取 args[len-2] 与 args[len-1] 计算 Separator ID 与资源文件 ID\n            ├─ 0x0000f9b8 (build_vmp_asset_path_from_id) -> assets/<6chars>.dat (niihhh.dat / zlsioh.dat)\n            ├─ 0x0000f7e8 (load_SeparatorData) -> 解析 VMP 字节码、方法签名、寄存器数量\n            ├─ 0x00036f0c (VmHelper_init_dex_tables) -> 构建隔离 DEX string/type/field/method/proto 指针\n            ├─ 0x00039244 (unmarshal_jvalue_from_jobject) -> 参数拆箱至 jvalue[]\n            ├─ 0x0003044c (InterpretInternal) -> 256-Opcode 解释执行\n            └─ 0x0003ab48 (marshal_jvalue_to_jobject) -> 返回值装箱\n```\n\n");
 
-    rep.push_str(&format!("## 四、`InterpretInternal @ 0x{:08x}` 全量 256-Opcode 跳转表还原（`0x{:08x}`）\n\n", interp_va, jtable_va));
+    rep.push_str(&format!(
+        "## 四、`InterpretInternal @ 0x{:08x}` 全量 256-Opcode 跳转表还原（`0x{:08x}`）\n\n",
+        interp_va, jtable_va
+    ));
     rep.push_str("### 4.1 语义类别分布统计\n\n| 语义分类 | Opcode 数量 | 对应 Dalvik 家族 |\n|---|---:|---|\n");
     for (cat, cnt) in &cat_counts {
         rep.push_str(&format!("| `{}` | {} | — |\n", cat, cnt));
@@ -544,7 +653,15 @@ pub fn run_secsdk_vmp(
         let calls_s = if e.calls.is_empty() {
             "—".to_string()
         } else {
-            format!("`{}`", e.calls.iter().take(4).cloned().collect::<Vec<_>>().join(", "))
+            format!(
+                "`{}`",
+                e.calls
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
         rep.push_str(&format!(
             "| `0x{:02x}` ({:3}) | `0x{:08x}` | `{}` | {} | {} |\n",
@@ -553,8 +670,114 @@ pub fn run_secsdk_vmp(
     }
 
     if let Some(rp) = report_out {
-        crate::write_out(Some(rp), &rep, &format!("Wrote secsdk VMP devirtualization report ({} opcodes, {} xor strings) -> {}", opcodes.len(), xor_strs.len(), rp));
+        crate::cli::write_out_checked(
+            Some(rp),
+            &rep,
+            &format!(
+                "Wrote secsdk VMP devirtualization report ({} opcodes, {} xor strings) -> {}",
+                opcodes.len(),
+                xor_strs.len(),
+                rp
+            ),
+        )?;
     } else {
-        println!("Decoded {} XOR strings, classified {}/256 VMP opcodes @ jtable 0x{:08x}", xor_strs.len(), opcodes.len(), jtable_va);
+        println!(
+            "Decoded {} XOR strings, classified {}/256 VMP opcodes @ jtable 0x{:08x}",
+            xor_strs.len(),
+            opcodes.len(),
+            jtable_va
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    #[test]
+    fn test_scan_xor18_strings_decodes_high_bit_cyclic_entries() {
+        let key = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let plain = b"com/netease/nis/sdkwrapper/Utils";
+        let mut data = vec![0u8; 16];
+        for (i, &b) in plain.iter().enumerate() {
+            data.push((b ^ key[i & 7]) | 0x80);
+        }
+        data.push(0);
+        data.resize(80, 0);
+
+        let elf = Elf64::synthetic_for_test(
+            data,
+            vec![Section {
+                name: ".data".into(),
+                sh_type: 1,
+                sh_addr: 0x62000,
+                sh_offset: 0,
+                sh_size: 80,
+                sh_link: 0,
+                sh_entsize: 0,
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let hits = scan_xor18_strings(&elf);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].va, 0x62010);
+        assert_eq!(hits[0].text, "com/netease/nis/sdkwrapper/Utils");
+    }
+
+    #[test]
+    fn test_find_256_switch_jtable_locates_interpreter_table() {
+        let mut buf = vec![0u8; 0x2000];
+        // .text @ file 0..0x1000, VA 0x30000..0x31000; handlers at 0x30100 + (i % 8)*4
+        for off in (0..0x1000).step_by(4) {
+            buf[off..off + 4].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        }
+        // .rodata @ file 0x1000..0x2000, VA 0x48000..0x49000; jtable @ 0x48040
+        let jtbl_va = 0x48040u64;
+        let jtbl_off = 0x1040usize;
+        for idx in 0..256usize {
+            let target = 0x30100i64 + ((idx % 8) as i64) * 4;
+            let rel = (target - (jtbl_va as i64)) as i32;
+            buf[jtbl_off + idx * 4..jtbl_off + (idx + 1) * 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x30000,
+                    sh_offset: 0,
+                    sh_size: 0x1000,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".rodata".into(),
+                    sh_type: 1,
+                    sh_addr: 0x48000,
+                    sh_offset: 0x1000,
+                    sh_size: 0x1000,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            vec![FdeFunc {
+                start: 0x30080,
+                end: 0x30800,
+                size: 0x780,
+            }],
+        );
+        assert_eq!(find_256_switch_jtable(&elf), Some((0x48040, 0x30080)));
+    }
+
+    #[test]
+    fn test_decode_bl_target_positive_and_negative() {
+        assert_eq!(decode_bl_target(0x1000, 0x9400_0004), Some(0x1010));
+        assert_eq!(decode_bl_target(0x1010, 0x97FF_FFFC), Some(0x1000));
+        assert_eq!(decode_bl_target(0x1000, 0xD65F_03C0), None);
     }
 }

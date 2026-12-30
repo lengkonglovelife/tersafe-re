@@ -83,7 +83,10 @@ pub fn arm64_syscall_name(nr: u32) -> &'static str {
 }
 
 /// Auto-locate and decrypt all entries of the rolling-key `+0x53` string pool (sub_31FA4 @ libtdmqimei.so)
-pub fn decrypt_qimei_pool(elf: &Elf64, hint_va: Option<u64>) -> Option<(u64, usize, Vec<PoolString>)> {
+pub fn decrypt_qimei_pool(
+    elf: &Elf64,
+    hint_va: Option<u64>,
+) -> Option<(u64, usize, Vec<PoolString>)> {
     let ro = elf.section(".rodata")?;
     let ro_off = ro.sh_offset as usize;
     let ro_sz = ro.sh_size as usize;
@@ -115,7 +118,11 @@ pub fn decrypt_qimei_pool(elf: &Elf64, hint_va: Option<u64>) -> Option<(u64, usi
             } else {
                 &dec[..]
             };
-            if !trimmed.is_empty() && trimmed.iter().all(|&c| (0x20..0x7F).contains(&c) || matches!(c, b'\t' | b'\n' | b'\r')) {
+            if !trimmed.is_empty()
+                && trimmed
+                    .iter()
+                    .all(|&c| (0x20..0x7F).contains(&c) || matches!(c, b'\t' | b'\n' | b'\r'))
+            {
                 out.push(PoolString {
                     offset: pos as u16,
                     len: slen as u16,
@@ -133,7 +140,10 @@ pub fn decrypt_qimei_pool(elf: &Elf64, hint_va: Option<u64>) -> Option<(u64, usi
     if let Some(h) = hint_va {
         let hits = try_decode_at(h, 0x3000);
         if hits.len() >= 50 {
-            let span = hits.last().map(|x| x.offset as usize + 3 + x.len as usize).unwrap_or(0);
+            let span = hits
+                .last()
+                .map(|x| x.offset as usize + 3 + x.len as usize)
+                .unwrap_or(0);
             return Some((h, span, hits));
         }
     }
@@ -143,7 +153,10 @@ pub fn decrypt_qimei_pool(elf: &Elf64, hint_va: Option<u64>) -> Option<(u64, usi
         if cand_va >= ro.sh_addr && cand_va < ro.sh_addr + ro.sh_size {
             let hits = try_decode_at(cand_va, 0x264b);
             if hits.len() >= 100 {
-                let span = hits.last().map(|x| x.offset as usize + 3 + x.len as usize).unwrap_or(0);
+                let span = hits
+                    .last()
+                    .map(|x| x.offset as usize + 3 + x.len as usize)
+                    .unwrap_or(0);
                 return Some((cand_va, span, hits));
             }
         }
@@ -163,7 +176,10 @@ pub fn decrypt_qimei_pool(elf: &Elf64, hint_va: Option<u64>) -> Option<(u64, usi
                 let va = ro.sh_addr + i as u64;
                 let hits = try_decode_at(va, 0x3000);
                 if hits.len() >= 80 {
-                    let span = hits.last().map(|x| x.offset as usize + 3 + x.len as usize).unwrap_or(0);
+                    let span = hits
+                        .last()
+                        .map(|x| x.offset as usize + 3 + x.len as usize)
+                        .unwrap_or(0);
                     return Some((va, span, hits));
                 }
             }
@@ -253,7 +269,9 @@ fn try_extract_jni_table_stride(elf: &Elf64, table_va: u64, stride: u64) -> Vec<
         let sg = elf.read_cstr_va(sp);
         let valid_name = !nm.is_empty()
             && nm.len() <= 64
-            && nm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+            && nm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
         let valid_sig = sg.starts_with('(')
             && sg.contains(')')
             && sg.len() <= 256
@@ -272,7 +290,10 @@ fn try_extract_jni_table_stride(elf: &Elf64, table_va: u64, stride: u64) -> Vec<
     out
 }
 
-pub fn extract_qimei_jni_table(elf: &Elf64, table_opt: Option<u64>) -> (u64, u64, Vec<JniMethodEntry>) {
+pub fn extract_qimei_jni_table(
+    elf: &Elf64,
+    table_opt: Option<u64>,
+) -> (u64, u64, Vec<JniMethodEntry>) {
     if let Some(tva) = table_opt {
         let e32 = try_extract_jni_table_stride(elf, tva, 32);
         let e24 = try_extract_jni_table_stride(elf, tva, 24);
@@ -324,7 +345,10 @@ fn find_qimei_class_name(elf: &Elf64, pool_strs: &[PoolString]) -> String {
         if let Some(sec) = elf.section(sec_name) {
             if sec.sh_type != 8 && (sec.sh_offset + sec.sh_size) as usize <= elf.data.len() {
                 let s = &elf.data[sec.sh_offset as usize..(sec.sh_offset + sec.sh_size) as usize];
-                for pat in [b"com/tencent/tdm/qimei/uin/U".as_slice(), b"com/tencent/qimei/uin/U".as_slice()] {
+                for pat in [
+                    b"com/tencent/tdm/qimei/uin/U".as_slice(),
+                    b"com/tencent/qimei/uin/U".as_slice(),
+                ] {
                     if s.windows(pat.len()).any(|w| w == pat) {
                         return String::from_utf8_lossy(pat).into_owned();
                     }
@@ -342,11 +366,15 @@ pub fn run_qimei_analyze(
     jni_table_opt: Option<u64>,
     funcs_out: Option<&str>,
     report_out: Option<&str>,
-) {
+) -> Result<(), String> {
     let plt_map = find_plt_targets(elf);
     let syscalls = scan_direct_syscalls(elf);
-    let (pool_va, pool_span, pool_strs) = decrypt_qimei_pool(elf, pool_va_opt).unwrap_or((0, 0, Vec::new()));
-    let by_off: BTreeMap<u16, String> = pool_strs.iter().map(|s| (s.offset, s.text.clone())).collect();
+    let (pool_va, pool_span, pool_strs) =
+        decrypt_qimei_pool(elf, pool_va_opt).unwrap_or((0, 0, Vec::new()));
+    let by_off: BTreeMap<u16, String> = pool_strs
+        .iter()
+        .map(|s| (s.offset, s.text.clone()))
+        .collect();
 
     // Find decryptor function VA: candidate with highest BL incoming edges passing W1 < pool_span
     let mut bl_targets: BTreeMap<u64, Vec<(u64, u16)>> = BTreeMap::new();
@@ -411,26 +439,92 @@ pub fn run_qimei_analyze(
     // Build semantic function names for stripped functions
     let mut recon: BTreeMap<u64, (String, String)> = BTreeMap::new();
     if onload_va != 0 {
-        recon.insert(onload_va, ("JNI_OnLoad".into(), "动态注册并初始化 QIMEI 运行时".into()));
+        recon.insert(
+            onload_va,
+            ("JNI_OnLoad".into(), "动态注册并初始化 QIMEI 运行时".into()),
+        );
     }
     // Only apply known Calabiyau-specific offset hints when binary matches libtdmqimei.so layout
     if onload_va == 0x0002306c {
-        recon.insert(0x00022f40, ("qimei_jni_init_dispatch".into(), "调用 sub_32650/sub_32B0C/sub_8995C 注册 18 个 JNI 方法".into()));
-        recon.insert(0x00032650, ("get_jnienv_checked".into(), "向 JavaVM 试探 GetEnv 1.4/1.6/1.2/1.1".into()));
-        recon.insert(0x00032b0c, ("set_global_jnienv".into(), "缓存 JavaEnv* 至 qword_B8E98".into()));
-        recon.insert(0x0008995c, ("register_U_natives".into(), "解密串池后动态注册 com/tencent/tdm/qimei/uin/U 全部本地方法".into()));
-        recon.insert(0x00089580, ("check_U_u_artMethod_hook".into(), "校验 U.u()L... 是否存在 ART Method Hook".into()));
-        recon.insert(0x00039068, ("RegisterNatives_versioned".into(), "逐项比对 mnav()I 版本号并调 JNI RegisterNatives".into()));
-        recon.insert(0x00031de4, ("init_rodata_string_pool".into(), "malloc(0x264B) 并拷贝 .rodata 字符串密文池至堆区".into()));
-        recon.insert(0x0007a5d0, ("qimei_unified_collector_dispatch".into(), "49.9 KB OLLVM+MBA 核心调度器（按模式 0/1/3/6/7 执行设备采集与指纹生成）".into()));
-        recon.insert(0x0006f290, ("qimei_protobuf_or_report_packer".into(), "28.7 KB OLLVM 核心序列化/数据打包函数".into()));
-        recon.insert(0x00060834, ("qimei_protobuf_varint_encoder".into(), "14.0 KB OLLVM Varint 编码写入器".into()));
+        recon.insert(
+            0x00022f40,
+            (
+                "qimei_jni_init_dispatch".into(),
+                "调用 sub_32650/sub_32B0C/sub_8995C 注册 18 个 JNI 方法".into(),
+            ),
+        );
+        recon.insert(
+            0x00032650,
+            (
+                "get_jnienv_checked".into(),
+                "向 JavaVM 试探 GetEnv 1.4/1.6/1.2/1.1".into(),
+            ),
+        );
+        recon.insert(
+            0x00032b0c,
+            (
+                "set_global_jnienv".into(),
+                "缓存 JavaEnv* 至 qword_B8E98".into(),
+            ),
+        );
+        recon.insert(
+            0x0008995c,
+            (
+                "register_U_natives".into(),
+                "解密串池后动态注册 com/tencent/tdm/qimei/uin/U 全部本地方法".into(),
+            ),
+        );
+        recon.insert(
+            0x00089580,
+            (
+                "check_U_u_artMethod_hook".into(),
+                "校验 U.u()L... 是否存在 ART Method Hook".into(),
+            ),
+        );
+        recon.insert(
+            0x00039068,
+            (
+                "RegisterNatives_versioned".into(),
+                "逐项比对 mnav()I 版本号并调 JNI RegisterNatives".into(),
+            ),
+        );
+        recon.insert(
+            0x00031de4,
+            (
+                "init_rodata_string_pool".into(),
+                "malloc(0x264B) 并拷贝 .rodata 字符串密文池至堆区".into(),
+            ),
+        );
+        recon.insert(
+            0x0007a5d0,
+            (
+                "qimei_unified_collector_dispatch".into(),
+                "49.9 KB OLLVM+MBA 核心调度器（按模式 0/1/3/6/7 执行设备采集与指纹生成）".into(),
+            ),
+        );
+        recon.insert(
+            0x0006f290,
+            (
+                "qimei_protobuf_or_report_packer".into(),
+                "28.7 KB OLLVM 核心序列化/数据打包函数".into(),
+            ),
+        );
+        recon.insert(
+            0x00060834,
+            (
+                "qimei_protobuf_varint_encoder".into(),
+                "14.0 KB OLLVM Varint 编码写入器".into(),
+            ),
+        );
     }
     recon.insert(
         dec_va,
         (
             "decrypt_rodata_pool_str".into(),
-            format!("变步长密钥 (+0x53) 解密 .rodata @ 0x{:08x} 字符串池", pool_va),
+            format!(
+                "变步长密钥 (+0x53) 解密 .rodata @ 0x{:08x} 字符串池",
+                pool_va
+            ),
         ),
     );
 
@@ -452,7 +546,10 @@ pub fn run_qimei_analyze(
         recon.entry(s.func_va).or_insert_with(|| {
             (
                 format!("sys_{}_{:x}", s.sys_name, s.func_va),
-                format!("ARM64 直调系统调用 SVC #0 (X8={}, {}) 绕过 libc Hook", s.nr, s.sys_name),
+                format!(
+                    "ARM64 直调系统调用 SVC #0 (X8={}, {}) 绕过 libc Hook",
+                    s.nr, s.sys_name
+                ),
             )
         });
     }
@@ -462,7 +559,8 @@ pub fn run_qimei_analyze(
             continue;
         }
         let joined = strs.join(" | ");
-        let auto_nm = if joined.contains("ro.genymotion.version") || joined.contains("persist.vmos") {
+        let auto_nm = if joined.contains("ro.genymotion.version") || joined.contains("persist.vmos")
+        {
             format!("qimei_probe_sysprop_emulator_{:05x}", fva)
         } else if joined.contains("MSDKLogin") || joined.contains("qqOpenId") {
             format!("qimei_collect_tencent_accounts_{:05x}", fva)
@@ -495,7 +593,12 @@ pub fn run_qimei_analyze(
         } else {
             format!("qimei_logic_{:05x}", fva)
         };
-        let preview: String = strs.iter().take(4).cloned().collect::<Vec<_>>().join("`, `");
+        let preview: String = strs
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("`, `");
         recon.insert(fva, (auto_nm, format!("引用加密串: `{}`", preview)));
     }
 
@@ -522,48 +625,108 @@ pub fn run_qimei_analyze(
 
     if let Some(f_path) = funcs_out {
         let mut md = String::new();
-        md.push_str(&format!("# `{}` 全部命名函数与符号清单（含动态 JNI / 串池与 Syscall 重建）\n\n", elf_name));
+        md.push_str(&format!(
+            "# `{}` 全部命名函数与符号清单（含动态 JNI / 串池与 Syscall 重建）\n\n",
+            elf_name
+        ));
         md.push_str(&format!(
             "- `.dynsym` 显式导出函数：**1** 个 (`JNI_OnLoad @ 0x{:08x}`)\n- 动态注册 JNI 方法 (`{}`)：**{}** 个（表地址 `0x{:08x}`，步长 **{} B**）\n- 直调系统调用 (`SVC #0`)：**{}** 个\n- 基于 `.rodata` 加密串池逆向自动命名函数：**{}** 个\n- `.eh_frame` 总函数 FDE：**{}** 个（含 OLLVM CFF **{}**、CFF+MBA **{}**、MBA **{}**）\n\n---\n\n",
             onload_va, qimei_cls, jni_tbl.len(), jni_table_va, jni_stride, syscalls.len(), recon.len(), elf.fdes.len(), cff_count, cff_mba_count, mba_count
         ));
 
-        md.push_str(&format!("## 一、动态 `RegisterNatives` 完整方法表 (`{}`, `0x{:08x}`, stride={} B)\n\n", qimei_cls, jni_table_va, jni_stride));
+        md.push_str(&format!(
+            "## 一、动态 `RegisterNatives` 完整方法表 (`{}`, `0x{:08x}`, stride={} B)\n\n",
+            qimei_cls, jni_table_va, jni_stride
+        ));
         if jni_stride == 32 {
             md.push_str("| # | 方法名 | JNI 签名 | 函数 VA | Size (B) | 保护标签 | 版本标志 |\n|---:|---|---|---|---:|---|---:|\n");
         } else {
             md.push_str("| # | 方法名 | JNI 签名 | 函数 VA | Size (B) | 保护标签 |\n|---:|---|---|---|---:|---|\n");
         }
         for j in &jni_tbl {
-            let fde = elf.find_func_by_va(j.fn_va).cloned().unwrap_or(FdeFunc { start: j.fn_va, end: j.fn_va + 8, size: 8 });
+            let fde = elf.find_func_by_va(j.fn_va).cloned().unwrap_or(FdeFunc {
+                start: j.fn_va,
+                end: j.fn_va + 8,
+                size: 8,
+            });
             let tag = profile_func(elf, &fde, &plt_map, &[]).tag;
             if jni_stride == 32 {
-                md.push_str(&format!("| {} | `{}` | `{}` | `0x{:08x}` | {} | `{}` | {} |\n", j.index + 1, j.name, j.sig, j.fn_va, fde.size, tag, j.flag));
+                md.push_str(&format!(
+                    "| {} | `{}` | `{}` | `0x{:08x}` | {} | `{}` | {} |\n",
+                    j.index + 1,
+                    j.name,
+                    j.sig,
+                    j.fn_va,
+                    fde.size,
+                    tag,
+                    j.flag
+                ));
             } else {
-                md.push_str(&format!("| {} | `{}` | `{}` | `0x{:08x}` | {} | `{}` |\n", j.index + 1, j.name, j.sig, j.fn_va, fde.size, tag));
+                md.push_str(&format!(
+                    "| {} | `{}` | `{}` | `0x{:08x}` | {} | `{}` |\n",
+                    j.index + 1,
+                    j.name,
+                    j.sig,
+                    j.fn_va,
+                    fde.size,
+                    tag
+                ));
             }
         }
 
         md.push_str("\n---\n\n## 二、直调 Linux ARM64 系统调用 (`SVC #0`)\n\n");
-        md.push_str("| SVC 指令 VA | 所属函数 VA | Syscall 号 | 系统调用名 |\n|---|---|---:|---|\n");
+        md.push_str(
+            "| SVC 指令 VA | 所属函数 VA | Syscall 号 | 系统调用名 |\n|---|---|---:|---|\n",
+        );
         for s in &syscalls {
-            md.push_str(&format!("| `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n", s.insn_va, s.func_va, s.nr, s.sys_name));
+            md.push_str(&format!(
+                "| `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n",
+                s.insn_va, s.func_va, s.nr, s.sys_name
+            ));
         }
 
-        md.push_str(&format!("\n---\n\n## 三、逆向还原全量命名函数索引（{} 个）\n\n", recon.len()));
-        md.push_str("| # | VA | Size (B) | 保护标签 | 还原命名 | 职能摘要 |\n|---:|---|---:|---|---|---|\n");
+        md.push_str(&format!(
+            "\n---\n\n## 三、逆向还原全量命名函数索引（{} 个）\n\n",
+            recon.len()
+        ));
+        md.push_str(
+            "| # | VA | Size (B) | 保护标签 | 还原命名 | 职能摘要 |\n|---:|---|---:|---|---|---|\n",
+        );
         for (i, (&va, (nm, desc))) in recon.iter().enumerate() {
-            let fde = elf.find_func_by_va(va).cloned().unwrap_or(FdeFunc { start: va, end: va, size: 0 });
+            let fde = elf.find_func_by_va(va).cloned().unwrap_or(FdeFunc {
+                start: va,
+                end: va,
+                size: 0,
+            });
             let tag = profile_func(elf, &fde, &plt_map, &[]).tag;
-            md.push_str(&format!("| {} | `0x{:08x}` | {} | `{}` | `{}` | {} |\n", i + 1, va, fde.size, tag, nm, desc.replace('|', "\\|")));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | {} | `{}` | `{}` | {} |\n",
+                i + 1,
+                va,
+                fde.size,
+                tag,
+                nm,
+                desc.replace('|', "\\|")
+            ));
         }
 
-        let imports: Vec<_> = elf.symbols.iter().filter(|s| s.shndx == 0 || s.value == 0).collect();
-        md.push_str(&format!("\n---\n\n## 四、`.init_array`（{} 个）与 `.dynsym` 导入符号（{} 个）\n\n", elf.parse_init_array().len(), imports.len()));
+        let imports: Vec<_> = elf
+            .symbols
+            .iter()
+            .filter(|s| s.shndx == 0 || s.value == 0)
+            .collect();
+        md.push_str(&format!(
+            "\n---\n\n## 四、`.init_array`（{} 个）与 `.dynsym` 导入符号（{} 个）\n\n",
+            elf.parse_init_array().len(),
+            imports.len()
+        ));
         md.push_str("| # | Slot VA | Target VA | Size (B) |\n|---:|---|---|---:|\n");
         for (i, (slot, tgt)) in elf.parse_init_array().iter().enumerate() {
             let sz = elf.find_func_by_va(*tgt).map(|f| f.size).unwrap_or(0);
-            md.push_str(&format!("| {} | `0x{:08x}` | `0x{:08x}` | {} |\n", i, slot, tgt, sz));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | `0x{:08x}` | {} |\n",
+                i, slot, tgt, sz
+            ));
         }
         md.push_str("\n| # | PLT VA | 导入符号 |\n|---:|---|---|\n");
         let mut sym_to_plt: BTreeMap<&str, u64> = BTreeMap::new();
@@ -571,16 +734,30 @@ pub fn run_qimei_analyze(
             sym_to_plt.insert(nm.as_str(), pva);
         }
         for (i, s) in imports.iter().enumerate() {
-            let pstr = sym_to_plt.get(s.name.as_str()).map(|v| format!("`0x{:08x}`", v)).unwrap_or_else(|| "—".into());
+            let pstr = sym_to_plt
+                .get(s.name.as_str())
+                .map(|v| format!("`0x{:08x}`", v))
+                .unwrap_or_else(|| "—".into());
             md.push_str(&format!("| {} | {} | `{}` |\n", i + 1, pstr, s.name));
         }
 
-        crate::write_out(Some(f_path), &md, &format!("Wrote qimei named functions list ({} reconstructed) -> {}", recon.len(), f_path));
+        crate::cli::write_out_checked(
+            Some(f_path),
+            &md,
+            &format!(
+                "Wrote qimei named functions list ({} reconstructed) -> {}",
+                recon.len(),
+                f_path
+            ),
+        )?;
     }
 
     if let Some(rp) = report_out {
         let mut rep = String::new();
-        rep.push_str(&format!("# `{}` 反混淆、串池全解密与深度分析报告\n\n", elf_name));
+        rep.push_str(&format!(
+            "# `{}` 反混淆、串池全解密与深度分析报告\n\n",
+            elf_name
+        ));
         rep.push_str("## 一、加壳与混淆特征总结\n\n");
         let max_desc = if let Some((mva, msz, mcmp, mmba)) = max_cff {
             format!("最大函数 `0x{:08x}` 达 {} B、含 {} 个状态比较和 {} 处 MBA，可用 `tersafe-re deflatten` 还原 CFG", mva, msz, mcmp, mmba)
@@ -608,9 +785,97 @@ pub fn run_qimei_analyze(
         rep.push_str(&format!("{} 条）\n\n", pool_strs.len()));
         rep.push_str("| Pool Offset | Len | Init Key | 明文字符串 |\n|---|---:|---|---|\n");
         for p in &pool_strs {
-            let esc = p.text.replace('|', "\\|").replace('\n', "\\n").replace('\t', "\\t");
-            rep.push_str(&format!("| `0x{:04x}` ({}) | {} | `0x{:02x}` | `{}` |\n", p.offset, p.offset, p.len, p.key, esc));
+            let esc = p
+                .text
+                .replace('|', "\\|")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t");
+            rep.push_str(&format!(
+                "| `0x{:04x}` ({}) | {} | `0x{:02x}` | `{}` |\n",
+                p.offset, p.offset, p.len, p.key, esc
+            ));
         }
-        crate::write_out(Some(rp), &rep, &format!("Wrote qimei full decrypted report ({} strings, {} syscalls) -> {}", pool_strs.len(), syscalls.len(), rp));
+        crate::cli::write_out_checked(
+            Some(rp),
+            &rep,
+            &format!(
+                "Wrote qimei full decrypted report ({} strings, {} syscalls) -> {}",
+                pool_strs.len(),
+                syscalls.len(),
+                rp
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    #[test]
+    fn test_arm64_syscall_name_lookup() {
+        assert_eq!(arm64_syscall_name(56), "openat");
+        assert_eq!(arm64_syscall_name(117), "ptrace");
+        assert_eq!(arm64_syscall_name(279), "memfd_create");
+        assert_eq!(arm64_syscall_name(439), "faccessat2");
+        assert_eq!(arm64_syscall_name(9999), "sys_unknown");
+    }
+
+    #[test]
+    fn test_scan_direct_syscalls_extracts_mov_x8_and_w8() {
+        let mut raw = Vec::new();
+        // MOVZ X8, #56 (0xD2800708); SVC #0 (0xD4000001); RET (0xD65F03C0)
+        raw.extend_from_slice(&0xD280_0708u32.to_le_bytes());
+        raw.extend_from_slice(&0xD400_0001u32.to_le_bytes());
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // MOVZ W8, #117 (0x52800EA8); SVC #0 (0xD4000001); RET
+        raw.extend_from_slice(&0x5280_0EA8u32.to_le_bytes());
+        raw.extend_from_slice(&0xD400_0001u32.to_le_bytes());
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+
+        let elf = Elf64::from_raw_arm64(raw, 0x20_0000).expect("raw arm64");
+        let hits = scan_direct_syscalls(&elf);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].nr, 56);
+        assert_eq!(hits[0].sys_name, "openat");
+        assert_eq!(hits[1].nr, 117);
+        assert_eq!(hits[1].sys_name, "ptrace");
+    }
+
+    #[test]
+    fn test_decrypt_qimei_pool_rolling_add_83() {
+        let mut ro_blob = Vec::new();
+        for idx in 0..52u8 {
+            let plain = format!("/proc/self/qimei_{:02}\0", idx);
+            let pb = plain.as_bytes();
+            let key = 0x35u8.wrapping_add(idx);
+            ro_blob.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+            ro_blob.push(key);
+            for (j, &b) in pb.iter().enumerate() {
+                ro_blob.push(b ^ key.wrapping_add((j as u8).wrapping_mul(83)));
+            }
+        }
+        let ro_len = ro_blob.len() as u64;
+        let elf = Elf64::synthetic_for_test(
+            ro_blob,
+            vec![Section {
+                name: ".rodata".into(),
+                sh_type: 1,
+                sh_addr: 0x1000,
+                sh_offset: 0,
+                sh_size: ro_len,
+                sh_link: 0,
+                sh_entsize: 0,
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (pva, _span, strs) = decrypt_qimei_pool(&elf, Some(0x1000)).expect("qimei pool");
+        assert_eq!(pva, 0x1000);
+        assert_eq!(strs.len(), 52);
+        assert_eq!(strs[0].text, "/proc/self/qimei_00");
+        assert_eq!(strs[51].text, "/proc/self/qimei_51");
     }
 }

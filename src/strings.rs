@@ -35,9 +35,17 @@ pub fn decode_bitmask_32(n: u32, immr: u32, imms: u32) -> Option<u32> {
     let s = imms & levels;
     let r = immr & levels;
     let esize = 1u32 << length;
-    let mut welem = if s + 1 == 32 { u32::MAX } else { (1u32 << (s + 1)) - 1 };
+    let mut welem = if s + 1 == 32 {
+        u32::MAX
+    } else {
+        (1u32 << (s + 1)) - 1
+    };
     if r != 0 {
-        let mask = if esize == 32 { u32::MAX } else { (1u32 << esize) - 1 };
+        let mask = if esize == 32 {
+            u32::MAX
+        } else {
+            (1u32 << esize) - 1
+        };
         welem = ((welem >> r) | (welem << (esize - r))) & mask;
     }
     let mut res = 0u32;
@@ -123,6 +131,9 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
     let mut pc = start_va;
     while pc + 0xE0 <= end_va {
         let off = (text.sh_offset + (pc - start_va)) as usize;
+        if off + 0xE0 > elf.data.len() {
+            break;
+        }
         let w0 = r_u32(&elf.data, off);
         let w1 = r_u32(&elf.data, off + 4);
         let w2 = r_u32(&elf.data, off + 8);
@@ -148,7 +159,9 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
             for k in (0x50..0xC0).step_by(4) {
                 let ins = r_u32(&elf.data, off + k);
                 if (ins & 0xFFC0_0000) == 0x5200_0000 && ((ins >> 5) & 31) == (ins & 31) {
-                    if let Some(v) = decode_bitmask_32((ins >> 22) & 1, (ins >> 16) & 0x3F, (ins >> 10) & 0x3F) {
+                    if let Some(v) =
+                        decode_bitmask_32((ins >> 22) & 1, (ins >> 16) & 0x3F, (ins >> 10) & 0x3F)
+                    {
                         if v < 0x100 {
                             c_xor = Some(v as u8);
                         }
@@ -168,14 +181,20 @@ pub fn find_all_decryptors(elf: &Elf64) -> (Option<u64>, BTreeMap<u64, Decryptor
                     let rn = (ins >> 5) & 31;
                     let imm = ((ins >> 10) & 0xFFF) as i16;
                     // Exclude loop index / ptr increments (x14, x15, x10, x11, x8)
-                    if k >= 0x74 && imm <= 0xFF && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8)) {
+                    if k >= 0x74
+                        && imm <= 0xFF
+                        && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8))
+                    {
                         c_add = Some(imm);
                     }
                 } else if (ins & 0xFF80_0000) == 0x5100_0000 {
                     let rd = ins & 31;
                     let rn = (ins >> 5) & 31;
                     let imm = ((ins >> 10) & 0xFFF) as i16;
-                    if k >= 0x74 && imm <= 0xFF && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8)) {
+                    if k >= 0x74
+                        && imm <= 0xFF
+                        && (rd == rn || (rd != 14 && rn != 14 && rd != 15 && rn != 10 && rn != 8))
+                    {
                         c_add = Some(-imm);
                     }
                 }
@@ -230,7 +249,7 @@ pub fn find_mod100_routers(elf: &Elf64, decs: &BTreeMap<u64, Decryptor>) -> (Vec
                     let base_off = text.sh_offset as usize;
                     let len = text.sh_size as usize;
                     let mut p = 0usize;
-                    while p + 8 <= len {
+                    while p + 8 <= len && base_off + p + 8 <= elf.data.len() {
                         let pc = base_va + p as u64;
                         let ins = r_u32(&elf.data, base_off + p);
                         let mut matched = false;
@@ -272,7 +291,12 @@ pub fn find_mod100_routers(elf: &Elf64, decs: &BTreeMap<u64, Decryptor>) -> (Vec
     (table_100, routers)
 }
 
-pub fn decrypt_string(elf: &Elf64, pool_base: u64, str_id: u32, dec: &Decryptor) -> Option<(bool, String)> {
+pub fn decrypt_string(
+    elf: &Elf64,
+    pool_base: u64,
+    str_id: u32,
+    dec: &Decryptor,
+) -> Option<(bool, String)> {
     let base_off = elf.va_to_offset(pool_base)?;
     let start = base_off.checked_add(str_id as usize)?;
     if start + 3 >= elf.data.len() {
@@ -419,4 +443,81 @@ pub fn scan_and_decrypt_all(
 
     refs.sort_by_key(|r| r.call_va);
     (refs, wrappers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    #[test]
+    fn test_decode_bitmask_32_and_adr_adrp_helpers() {
+        // esize=4 (imms=0b111000=0x38) -> 0x1111_1111; esize=2 (imms=0b111100=0x3C) -> 0x5555_5555
+        assert_eq!(decode_bitmask_32(0, 0, 0x38), Some(0x1111_1111));
+        assert_eq!(decode_bitmask_32(0, 0, 0x3C), Some(0x5555_5555));
+        assert_eq!(decode_bitmask_32(1, 0, 0), None);
+        // ADR X0, +0x14 @ 0x2000 -> immlo=0, immhi=5 -> 0x100000A0
+        assert_eq!(decode_adr_imm(0x2000, 0x1000_00A0), Some(0x2014));
+        // ADRP X0, +0x2000 @ 0x1234 -> page 0x1000 + 0x2000 = 0x3000 (immlo=2 -> bit29..30 = 2 -> 0xD0000000)
+        assert_eq!(decode_adrp_page(0x1234, 0xD000_0000), Some(0x3000));
+    }
+
+    #[test]
+    fn test_decrypt_string_verifies_rolling_checksum() {
+        let plain = b"/proc/self/status";
+        let key0 = 0x4Bu8;
+        let dec = Decryptor {
+            va: 0x1000,
+            c_xor: 0x27,
+            c_add: 13,
+        };
+        let mut pool = vec![0u8; 8];
+        let str_id = pool.len() as u32;
+        pool.push(key0);
+        pool.push((plain.len() as u8) ^ key0);
+        let mut k = key0 as i32;
+        let mut chk = 0xFFu8;
+        for (i, &ch) in plain.iter().enumerate() {
+            pool.push(ch ^ ((k & 0xFF) as u8));
+            chk ^= ch;
+            k = (((k + i as i32) ^ (dec.c_xor as i32)) + (dec.c_add as i32)) & 0xFF;
+        }
+        pool.push(chk ^ key0 ^ 0xFF);
+        pool.extend_from_slice(&[0u8; 8]);
+
+        let sz = pool.len() as u64;
+        let mut elf = Elf64::synthetic_for_test(
+            pool,
+            vec![Section {
+                name: ".rodata".into(),
+                sh_type: 1,
+                sh_addr: 0x50000,
+                sh_offset: 0,
+                sh_size: sz,
+                sh_link: 0,
+                sh_entsize: 0,
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (ok, s) = decrypt_string(&elf, 0x50000, str_id, &dec).expect("decrypt ok");
+        assert!(ok);
+        assert_eq!(s, "/proc/self/status");
+
+        // Flip checksum byte -> checksum_ok must become false
+        let chk_idx = (str_id as usize) + 2 + plain.len();
+        elf.data[chk_idx] ^= 1;
+        let (ok_bad, _) = decrypt_string(&elf, 0x50000, str_id, &dec).expect("still decodes");
+        assert!(!ok_bad);
+    }
+
+    #[test]
+    fn test_try_extract_w0_imm_back_combines_movz_and_movk() {
+        let mut code = Vec::new();
+        // MOVZ W0, #0x3456 (0x52868AC0); MOVK W0, #0x0012, LSL #16 (0x72A00240); BL target
+        code.extend_from_slice(&0x5286_8AC0u32.to_le_bytes());
+        code.extend_from_slice(&0x72A0_0240u32.to_le_bytes());
+        code.extend_from_slice(&0x9400_0010u32.to_le_bytes());
+        assert_eq!(try_extract_w0_imm_back(&code, 8), Some(0x0012_3456));
+    }
 }

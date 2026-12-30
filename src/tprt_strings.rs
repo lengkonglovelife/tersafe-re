@@ -89,7 +89,7 @@ pub fn auto_locate_tprt_pool(elf: &Elf64) -> Option<(u64, u64, u64, u64)> {
                                 }
                             }
                         }
-                        if getters.len() >= 1 {
+                        if !getters.is_empty() {
                             let pool_va = getters[0];
                             let cache_va = getters.get(1).copied().unwrap_or(0);
                             return Some((disp_va, pool_va, cache_va, tbl));
@@ -186,7 +186,7 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                     let rd = (insn & 0x1F) as usize;
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let sh = ((insn >> 22) & 1) * 12;
-                    let imm = (((insn >> 10) & 0xFFF) << sh) as u32;
+                    let imm = ((insn >> 10) & 0xFFF) << sh;
                     if ((rd == 8 && rn == 12) || (rd == rn && (1..=15).contains(&imm)))
                         && (1..=255).contains(&imm)
                     {
@@ -211,8 +211,9 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                     if is_add_i || is_sub_i {
                         let rn = ((insn >> 5) & 0x1F) as usize;
                         let sh = ((insn >> 22) & 1) * 12;
-                        let imm = (((insn >> 10) & 0xFFF) << sh) as u32;
-                        if (rn == 12 || rn == 9 || rn == 16 || rn == 17) && (1..=255).contains(&imm) {
+                        let imm = ((insn >> 10) & 0xFFF) << sh;
+                        if (rn == 12 || rn == 9 || rn == 16 || rn == 17) && (1..=255).contains(&imm)
+                        {
                             c_add = Some(imm as u8);
                             is_sub = is_sub_i;
                             break;
@@ -258,7 +259,9 @@ fn decrypt_one(pool: &[u8], id: usize, step: &HandlerStep) -> Option<String> {
         };
     }
     let s = String::from_utf8(out).ok()?;
-    if s.chars().all(|c| (!c.is_control()) || matches!(c, '\t' | '\r' | '\n')) {
+    if s.chars()
+        .all(|c| (!c.is_control()) || matches!(c, '\t' | '\r' | '\n'))
+    {
         Some(s)
     } else {
         None
@@ -271,6 +274,7 @@ fn is_ascii_printable_str(s: &str) -> bool {
             .all(|c| (32..127).contains(&(c as u32)) || matches!(c, '\t' | '\r' | '\n'))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_reg_back(
     data: &[u8],
     t_off: usize,
@@ -410,7 +414,8 @@ fn eval_reg_back(
                         adrp_pg = Some(pg + add_off);
                         break;
                     }
-                    if (w2 & 0xFF80_0000) == 0x9100_0000 && (((w2 >> 5) & 0x1F) as usize) == r_base {
+                    if (w2 & 0xFF80_0000) == 0x9100_0000 && (((w2 >> 5) & 0x1F) as usize) == r_base
+                    {
                         let sh = if ((w2 >> 22) & 1) != 0 { 12 } else { 0 };
                         add_off = (((w2 >> 10) & 0xFFF) as u64) << sh;
                     }
@@ -789,7 +794,8 @@ pub fn decrypt_tprt_pool(
     // Neighbor sweep to pick up dynamically indexed pool entries
     let mut checked: BTreeSet<usize> = id_to_calls.keys().copied().collect();
     let mut dyn_found = 0usize;
-    let static_snapshot: Vec<(usize, usize)> = entries.iter().map(|(&id, s)| (id, s.len())).collect();
+    let static_snapshot: Vec<(usize, usize)> =
+        entries.iter().map(|(&id, s)| (id, s.len())).collect();
     for (sid, txt_len) in static_snapshot {
         let nxt = sid + txt_len + 2;
         for cand in [nxt, nxt.wrapping_add(1), nxt.saturating_sub(1)] {
@@ -919,12 +925,8 @@ pub fn run_tprt_strings(
     cache_va: u64,
     table_va: u64,
     out_file: Option<&str>,
-) {
-    let res = decrypt_tprt_pool(elf, disp_va, pool_va, table_va)
-        .unwrap_or_else(|e| {
-            eprintln!("tprt-strings error: {}", e);
-            std::process::exit(1);
-        });
+) -> Result<(), String> {
+    let res = decrypt_tprt_pool(elf, disp_va, pool_va, table_va)?;
 
     let report = format_tprt_strings_report(elf_name, disp_va, pool_va, cache_va, table_va, &res);
     let summary = format!(
@@ -941,5 +943,150 @@ pub fn run_tprt_strings(
         res.entries.len(),
         out_file.unwrap_or("stdout")
     );
-    crate::write_out(out_file, &report, &summary);
+    crate::cli::write_out_checked(out_file, &report, &summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    #[test]
+    fn test_decrypt_one_supports_rolling_add_and_sub() {
+        for is_sub in [false, true] {
+            let step = HandlerStep {
+                index: 7,
+                va: 0x1000,
+                xor_seen: true,
+                c_xor: 0x5A,
+                is_sub,
+                c_add: Some(19),
+                chk_seed: None,
+            };
+            let plain = b"ro.build.fingerprint";
+            let mut key = 0x73u8;
+            let mut pool = vec![0u8; 4];
+            let id = pool.len();
+            pool.push(key);
+            pool.push((plain.len() as u8) ^ key);
+            for (i, &ch) in plain.iter().enumerate() {
+                pool.push(ch ^ key);
+                let mixed = key.wrapping_add(i as u8) ^ step.c_xor;
+                key = if is_sub {
+                    mixed.wrapping_sub(19)
+                } else {
+                    mixed.wrapping_add(19)
+                };
+            }
+            assert_eq!(
+                decrypt_one(&pool, id, &step).as_deref(),
+                Some("ro.build.fingerprint")
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_handler_steps_decodes_eor_and_add_constants() {
+        let mut buf = vec![0u8; 0x500];
+        // Handler @ VA 0x1000 (file 0):
+        // MOVZ W9, #0x37 (0x528006E9); EOR W12, W12, W9 (0x4A09018C); ADD W8, W12, #5 (0x11001588); B.NE +0 (0x54000001)
+        let h_insns = [0x5280_06E9u32, 0x4A09_018C, 0x1100_1588, 0x5400_0001];
+        for (i, w) in h_insns.iter().enumerate() {
+            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // 100-entry pointer table @ VA 0x2000 (file 0x100): all pointing to 0x1000
+        for idx in 0..100usize {
+            buf[0x100 + idx * 8..0x108 + idx * 8].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 0x100,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".data.rel.ro".into(),
+                    sh_type: 1,
+                    sh_addr: 0x2000,
+                    sh_offset: 0x100,
+                    sh_size: 0x380,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let steps = extract_handler_steps(&elf, 0x2000);
+        assert_eq!(steps.len(), 100);
+        assert!(steps[0].xor_seen);
+        assert_eq!(steps[0].c_xor, 0x37);
+        assert_eq!(steps[0].c_add, Some(5));
+        assert!(!steps[0].is_sub);
+    }
+
+    #[test]
+    fn test_auto_locate_tprt_pool_matches_magic_mod100_dispatcher() {
+        let mut buf = vec![0u8; 0x300];
+        // Dispatcher @ VA 0x1000 (file 0):
+        // w0..w2 = %100 magic, w3 = ADR X9, +0x1F4 (target 0x1200 @ pc=0x100C -> delta=0x1F4: immlo=0, immhi=0x7D -> 0x10000FA9), w4 = BR X9 (0xD61F0120)
+        let disp = [
+            0x5290_A3E8u32,
+            0x72AA_3D68,
+            0x9B28_7C08,
+            0x1000_0FA9,
+            0xD61F_0120,
+        ];
+        for (i, w) in disp.iter().enumerate() {
+            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Handler0 @ VA 0x1040 (file 0x40): BL getter0 (0x1060 -> +8 insns -> 0x94000008); BL getter1 (0x1070 -> +11 insns -> 0x9400000B); RET
+        buf[0x40..0x44].copy_from_slice(&0x9400_0008u32.to_le_bytes());
+        buf[0x44..0x48].copy_from_slice(&0x9400_000Bu32.to_le_bytes());
+        buf[0x48..0x4C].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // getter0 @ VA 0x1060 (file 0x60): ADR X0, +0x200 (0x1260: immlo=0, immhi=0x80 -> 0x10001000); RET
+        buf[0x60..0x64].copy_from_slice(&0x1000_1000u32.to_le_bytes());
+        buf[0x64..0x68].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // getter1 @ VA 0x1070 (file 0x70): ADR X0, +0x200 (0x1270 -> 0x10001000); RET
+        buf[0x70..0x74].copy_from_slice(&0x1000_1000u32.to_le_bytes());
+        buf[0x74..0x78].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // Table @ VA 0x1200 (file 0x200): slot[0] = 0x1040
+        buf[0x200..0x208].copy_from_slice(&0x1040u64.to_le_bytes());
+
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 0x100,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".data.rel.ro".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1200,
+                    sh_offset: 0x200,
+                    sh_size: 0x100,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            auto_locate_tprt_pool(&elf),
+            Some((0x1000, 0x1260, 0x1270, 0x1200))
+        );
+    }
 }

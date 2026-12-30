@@ -126,7 +126,7 @@ pub fn scan_vm_and_cff(elf: &Elf64) -> VmScanStats {
             target_max: *v,
         });
     }
-    jump_tables.sort_by(|a, b| b.count.cmp(&a.count));
+    jump_tables.sort_by_key(|b| std::cmp::Reverse(b.count));
 
     VmScanStats {
         total_br,
@@ -156,20 +156,43 @@ pub fn find_plt_targets(elf: &Elf64) -> BTreeMap<u64, String> {
         return out;
     };
 
-    // Map got_slot -> symbol name
     let mut got_to_sym: BTreeMap<u64, String> = BTreeMap::new();
-    let cnt = (rela_plt.sh_size / 24) as usize;
-    for i in 0..cnt {
-        let o = rela_plt.sh_offset as usize + i * 24;
-        let r_offset = u64::from_le_bytes(elf.data[o..o + 8].try_into().unwrap());
-        let r_info = u64::from_le_bytes(elf.data[o + 8..o + 16].try_into().unwrap());
-        let sym_idx = (r_info >> 32) as usize;
-        let so = dynsym.sh_offset as usize + sym_idx * (dynsym.sh_entsize as usize);
-        if so + 4 <= elf.data.len() {
-            let st_name = r_u32(&elf.data, so) as usize;
-            let name = crate::elf::read_cstr(&elf.data, dynstr.sh_offset as usize + st_name);
-            if !name.is_empty() {
-                got_to_sym.insert(r_offset, name);
+    let Ok(rela_off) = usize::try_from(rela_plt.sh_offset) else {
+        return out;
+    };
+    let Ok(dsym_off) = usize::try_from(dynsym.sh_offset) else {
+        return out;
+    };
+    let Ok(dsym_ent) = usize::try_from(dynsym.sh_entsize) else {
+        return out;
+    };
+    let Ok(dstr_off) = usize::try_from(dynstr.sh_offset) else {
+        return out;
+    };
+    if rela_off < elf.data.len() && dsym_ent >= 24 {
+        let max_cnt = (elf.data.len() - rela_off) / 24;
+        let cnt = usize::try_from(rela_plt.sh_size / 24)
+            .unwrap_or(max_cnt)
+            .min(max_cnt);
+        for i in 0..cnt {
+            let o = rela_off + i * 24;
+            let r_offset = crate::elf::r_u64(&elf.data, o);
+            let r_info = crate::elf::r_u64(&elf.data, o + 8);
+            let sym_idx = (r_info >> 32) as usize;
+            let Some(so) = sym_idx
+                .checked_mul(dsym_ent)
+                .and_then(|s| dsym_off.checked_add(s))
+            else {
+                continue;
+            };
+            if so.saturating_add(4) <= elf.data.len() {
+                let st_name = r_u32(&elf.data, so) as usize;
+                if let Some(name_off) = dstr_off.checked_add(st_name) {
+                    let name = crate::elf::read_cstr(&elf.data, name_off);
+                    if !name.is_empty() {
+                        got_to_sym.insert(r_offset, name);
+                    }
+                }
             }
         }
     }
@@ -183,7 +206,10 @@ pub fn find_plt_targets(elf: &Elf64) -> BTreeMap<u64, String> {
         let i0 = r_u32(&elf.data, base_off + p);
         let i1 = r_u32(&elf.data, base_off + p + 4);
         let i3 = r_u32(&elf.data, base_off + p + 12);
-        if (i0 & 0x9F00_0000) == 0x9000_0000 && (i1 & 0xFFC0_0000) == 0xF940_0000 && i3 == 0xD61F_0220 {
+        if (i0 & 0x9F00_0000) == 0x9000_0000
+            && (i1 & 0xFFC0_0000) == 0xF940_0000
+            && i3 == 0xD61F_0220
+        {
             let pc = start_va + p as u64;
             let immlo = ((i0 >> 29) & 3) as i64;
             let immhi = ((i0 >> 5) & 0x7FFFF) as i64;
@@ -244,7 +270,8 @@ pub fn profile_func(
                 if p >= 8 {
                     let prev1 = r_u32(&elf.data, off + p - 4);
                     let prev2 = r_u32(&elf.data, off + p - 8);
-                    if (prev1 & 0xFFE0_0000) == 0x72A0_0000 && (prev2 & 0xFFE0_0000) == 0x5280_0000 {
+                    if (prev1 & 0xFFE0_0000) == 0x72A0_0000 && (prev2 & 0xFFE0_0000) == 0x5280_0000
+                    {
                         cff_cmps += 1;
                     }
                 }
@@ -253,7 +280,8 @@ pub fn profile_func(
                 if p >= 8 {
                     let prev1 = r_u32(&elf.data, off + p - 4);
                     let prev2 = r_u32(&elf.data, off + p - 8);
-                    if (prev1 & 0xFFE0_0000) == 0x72A0_0000 && (prev2 & 0xFFE0_0000) == 0x5280_0000 {
+                    if (prev1 & 0xFFE0_0000) == 0x72A0_0000 && (prev2 & 0xFFE0_0000) == 0x5280_0000
+                    {
                         cff_cmps += 1;
                     }
                 }
@@ -335,10 +363,11 @@ pub fn devirt_single_func(
     plt_map: &BTreeMap<u64, String>,
     dec_refs: &[DecryptedRef],
 ) -> String {
-    let f = elf
-        .find_func_by_va(va)
-        .cloned()
-        .unwrap_or(FdeFunc { start: va, end: va + 0x400, size: 0x400 });
+    let f = elf.find_func_by_va(va).cloned().unwrap_or(FdeFunc {
+        start: va,
+        end: va + 0x400,
+        size: 0x400,
+    });
     let prof = profile_func(elf, &f, plt_map, dec_refs);
 
     let mut out = String::new();
@@ -409,7 +438,7 @@ pub fn devirt_single_func(
                     let va_ref = page + ((((ins >> 10) & 0xFFF) as u64) << sh);
                     if elf.rela_relative.contains_key(&va_ref) {
                         let target = elf.rela_relative[&va_ref];
-                        if target >= 0x1C6A80 && target < 0x52CB70 {
+                        if (0x1C6A80..0x52CB70).contains(&target) {
                             jpt_refs.push((pc, va_ref, target));
                         }
                     }
@@ -434,13 +463,19 @@ pub fn devirt_single_func(
     }
 
     if !jpt_refs.is_empty() {
-        out.push_str(&format!("\n--- Resolved .data Indirect Jump Table Refs ({}) ---\n", jpt_refs.len()));
+        out.push_str(&format!(
+            "\n--- Resolved .data Indirect Jump Table Refs ({}) ---\n",
+            jpt_refs.len()
+        ));
         for (pc, table_va, first_tgt) in &jpt_refs {
-            out.push_str(&format!("  0x{:08x}: table @ 0x{:08x} -> slot[0]=0x{:08x}\n", pc, table_va, first_tgt));
+            out.push_str(&format!(
+                "  0x{:08x}: table @ 0x{:08x} -> slot[0]=0x{:08x}\n",
+                pc, table_va, first_tgt
+            ));
             for slot in 0..8u64 {
                 let sva = table_va + slot * 8;
                 if let Some(&t) = elf.rela_relative.get(&sva) {
-                    if t >= 0x1C6A80 && t < 0x52CB70 {
+                    if (0x1C6A80..0x52CB70).contains(&t) {
                         out.push_str(&format!("      [{slot}] 0x{sva:08x} -> 0x{t:08x}\n"));
                     } else {
                         break;
@@ -460,7 +495,10 @@ pub fn devirt_single_func(
         idx += 1;
     }
     if !fn_strs.is_empty() {
-        out.push_str(&format!("\n--- Decrypted Strings Referenced ({}) ---\n", fn_strs.len()));
+        out.push_str(&format!(
+            "\n--- Decrypted Strings Referenced ({}) ---\n",
+            fn_strs.len()
+        ));
         for r in fn_strs {
             out.push_str(&format!(
                 "  0x{:08x}: id={} ok={} {:?}\n",
@@ -477,7 +515,10 @@ pub fn devirt_single_func(
     }
 
     if !state_consts.is_empty() {
-        out.push_str(&format!("\n--- Flattened State-Machine 32-bit Constants ({}) ---\n", state_consts.len()));
+        out.push_str(&format!(
+            "\n--- Flattened State-Machine 32-bit Constants ({}) ---\n",
+            state_consts.len()
+        ));
         let mut uniq: Vec<i32> = state_consts.iter().map(|c| c.2).collect();
         uniq.sort();
         uniq.dedup();
@@ -495,4 +536,36 @@ pub fn devirt_single_func(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_vm_and_devirt_single_func_on_raw_arm64() {
+        let mut code = Vec::new();
+        // Function @ 0x4000: STP x29,x30,[sp,#-16]!; SVC #0; BR x8; RET
+        for w in [0xA9BF_7BFDu32, 0xD400_0001, 0xD61F_0100, 0xD65F_03C0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = Elf64::from_raw_arm64(code, 0x4000).unwrap();
+        let st = scan_vm_and_cff(&elf);
+        assert_eq!(st.total_svc, 1);
+        assert_eq!(st.total_br, 1);
+        let rep = devirt_single_func(&elf, 0x4000, &BTreeMap::new(), &[]);
+        assert!(rep.contains("0x00004000"));
+    }
+
+    #[test]
+    fn test_profile_func_reports_instruction_counts() {
+        let mut code = Vec::new();
+        for w in [0xA9BF_7BFDu32, 0xD400_0001, 0xD65F_03C0] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = Elf64::from_raw_arm64(code, 0x8000).unwrap();
+        let prof = profile_func(&elf, &elf.fdes[0], &BTreeMap::new(), &[]);
+        assert_eq!(prof.start, 0x8000);
+        assert_eq!(prof.svc_count, 1);
+    }
 }

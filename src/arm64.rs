@@ -324,7 +324,10 @@ mod tests {
         // ORR W0, WZR, #0xF000_0000 -> esize=32, s=3 (imms=3), r=4 (immr=4)
         assert_eq!(decode_bitmask_imm(0, 0, 4, 3), Some(0xF000_0000));
         // ORR X0, XZR, #0xFFFF_FFFF_FFFF_FFF0 -> sf=1, n=1, immr=60, imms=59
-        assert_eq!(decode_bitmask_imm(1, 1, 60, 59), Some(0xFFFF_FFFF_FFFF_FFF0));
+        assert_eq!(
+            decode_bitmask_imm(1, 1, 60, 59),
+            Some(0xFFFF_FFFF_FFFF_FFF0)
+        );
     }
 
     #[test]

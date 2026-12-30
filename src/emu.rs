@@ -107,7 +107,11 @@ fn emulate_maps_sscanf(st: &mut EmuState<'_>, src: &str, fmt: &str, out_ptrs: &[
                     si += 2;
                 }
                 let start = si;
-                let max_e = if width > 0 { (si + width).min(sb.len()) } else { sb.len() };
+                let max_e = if width > 0 {
+                    (si + width).min(sb.len())
+                } else {
+                    sb.len()
+                };
                 while si < max_e && sb[si].is_ascii_hexdigit() {
                     si += 1;
                 }
@@ -134,7 +138,11 @@ fn emulate_maps_sscanf(st: &mut EmuState<'_>, src: &str, fmt: &str, out_ptrs: &[
                 if (sb[si] == b'-' || sb[si] == b'+') && si + 1 < sb.len() {
                     si += 1;
                 }
-                let max_e = if width > 0 { (si + width).min(sb.len()) } else { sb.len() };
+                let max_e = if width > 0 {
+                    (si + width).min(sb.len())
+                } else {
+                    sb.len()
+                };
                 while si < max_e && sb[si].is_ascii_digit() {
                     si += 1;
                 }
@@ -158,7 +166,11 @@ fn emulate_maps_sscanf(st: &mut EmuState<'_>, src: &str, fmt: &str, out_ptrs: &[
             }
             b's' => {
                 let start = si;
-                let max_e = if width > 0 { (si + width).min(sb.len()) } else { sb.len() };
+                let max_e = if width > 0 {
+                    (si + width).min(sb.len())
+                } else {
+                    sb.len()
+                };
                 while si < max_e && !sb[si].is_ascii_whitespace() {
                     si += 1;
                 }
@@ -228,6 +240,14 @@ fn syscall_name(nr: u64) -> &'static str {
         232 => "mincore",
         _ => "sys_unknown",
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApkMockContext {
+    pub version_name: Option<String>,
+    pub version_code: Option<u64>,
+    pub cert_chars_hex: Option<String>,
+    pub extra_vfs_assets: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +398,10 @@ struct EmuState<'a> {
     unhandled_imports: BTreeSet<String>,
     watch_hits: Vec<(u64, u64, i32, i64)>,
     objvm_captured: Vec<(u64, Vec<u8>)>,
+    apk_ver_name: String,
+    apk_ver_code: u64,
+    apk_cert_hex: String,
+    cb_panicked: bool,
 }
 
 #[derive(Clone)]
@@ -455,13 +479,17 @@ impl<'a> EmuState<'a> {
         self.make_jobj("java/lang/String", ObjData::Str(s.to_string()))
     }
 
-    fn init_vfs(&mut self, assets_dir: Option<&str>) {
+    fn init_vfs(&mut self, assets_dir: Option<&str>, extra_assets: &BTreeMap<String, Vec<u8>>) {
         let pkg = self.pkg_name.clone();
         let short_pkg = pkg.rsplit('.').next().unwrap_or(&pkg).to_string();
-        self.vfs_files
-            .insert("/proc/self/cmdline".into(), format!("{}\0", pkg).into_bytes());
-        self.vfs_files
-            .insert("/proc/12345/cmdline".into(), format!("{}\0", pkg).into_bytes());
+        self.vfs_files.insert(
+            "/proc/self/cmdline".into(),
+            format!("{}\0", pkg).into_bytes(),
+        );
+        self.vfs_files.insert(
+            "/proc/12345/cmdline".into(),
+            format!("{}\0", pkg).into_bytes(),
+        );
         self.vfs_files.insert(
             "/proc/self/status".into(),
             format!(
@@ -496,33 +524,45 @@ impl<'a> EmuState<'a> {
                 if let Ok(rd) = std::fs::read_dir(p) {
                     for ent in rd.flatten() {
                         let ep = ent.path();
-                        if !ep.is_file() {
+                        let Ok(md) = ep.metadata() else {
+                            continue;
+                        };
+                        if !md.is_file() || md.len() > 4 * 1024 * 1024 {
                             continue;
                         }
                         let fn_str = ent.file_name().to_string_lossy().into_owned();
-                        if fn_str.starts_with("__tp")
-                            || matches!(fn_str.as_str(), "tpginf.dat" | "verifier" | "captcha_encrpted")
-                        {
-                            if let Ok(data) = std::fs::read(&ep) {
-                                self.vfs_files.insert(
-                                    format!("/data/data/{}/files/{}", pkg, fn_str),
-                                    data.clone(),
-                                );
-                                self.vfs_files.insert(format!("assets/{}", fn_str), data);
-                            }
+                        if let Ok(data) = std::fs::read(&ep) {
+                            self.vfs_files.insert(
+                                format!("/data/data/{}/files/{}", pkg, fn_str),
+                                data.clone(),
+                            );
+                            self.vfs_files.insert(format!("assets/{}", fn_str), data);
                         }
                     }
                 }
             }
         }
+        for (rel_name, data) in extra_assets {
+            let base_nm = rel_name.rsplit('/').next().unwrap_or(rel_name);
+            self.vfs_files.insert(
+                format!("/data/data/{}/files/{}", pkg, base_nm),
+                data.clone(),
+            );
+            self.vfs_files.insert(
+                format!("assets/{}", rel_name.trim_start_matches("assets/")),
+                data.clone(),
+            );
+        }
     }
 
     fn vfs_open(&mut self, path: &str, flags: u64) -> i64 {
-        self.vfs_log.push((self.phase.clone(), "open", path.to_string(), flags));
+        self.vfs_log
+            .push((self.phase.clone(), "open", path.to_string(), flags));
         if let Some(data) = self.vfs_files.get(path) {
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.open_fds.insert(fd, (path.to_string(), data.clone(), 0));
+            self.open_fds
+                .insert(fd, (path.to_string(), data.clone(), 0));
             return fd as i64;
         }
         let prefix = format!("/data/data/{}", self.pkg_name);
@@ -543,31 +583,56 @@ impl<'a> EmuState<'a> {
             .cloned()
             .unwrap_or_else(|| ("?".into(), "?".into(), "?".into()));
         let tag = if is_static { "CallStatic" } else { "Call" };
-        self.jni_log
-            .push((self.phase.clone(), format!("{}({}.{}{})", tag, cls_nm, m_nm, sig)));
+        self.jni_log.push((
+            self.phase.clone(),
+            format!("{}({}.{}{})", tag, cls_nm, m_nm, sig),
+        ));
 
         match m_nm.as_str() {
             "currentActivityThread" => self.make_jobj("android/app/ActivityThread", ObjData::Empty),
             "getApplication" => self.make_jobj("android/app/Application", ObjData::Empty),
             "getPackageName" => self.make_jstring(&self.pkg_name.clone()),
-            "getPackageManager" => self.make_jobj("android/content/pm/PackageManager", ObjData::Empty),
+            "getPackageManager" => {
+                self.make_jobj("android/content/pm/PackageManager", ObjData::Empty)
+            }
             "getApplicationInfo" => {
                 let mut m = BTreeMap::new();
-                m.insert("sourceDir".into(), ObjField::Str(format!("/data/app/{}/base.apk", self.pkg_name)));
-                m.insert("dataDir".into(), ObjField::Str(format!("/data/data/{}", self.pkg_name)));
-                m.insert("nativeLibraryDir".into(), ObjField::Str(format!("/data/app/{}/lib/arm64", self.pkg_name)));
+                m.insert(
+                    "sourceDir".into(),
+                    ObjField::Str(format!("/data/app/{}/base.apk", self.pkg_name)),
+                );
+                m.insert(
+                    "dataDir".into(),
+                    ObjField::Str(format!("/data/data/{}", self.pkg_name)),
+                );
+                m.insert(
+                    "nativeLibraryDir".into(),
+                    ObjField::Str(format!("/data/app/{}/lib/arm64", self.pkg_name)),
+                );
                 m.insert("uid".into(), ObjField::Int(10234));
                 m.insert("flags".into(), ObjField::Int(0));
                 self.make_jobj("android/content/pm/ApplicationInfo", ObjData::Map(m))
             }
             "getPackageInfo" => {
                 let mut m = BTreeMap::new();
-                m.insert("versionName".into(), ObjField::Str("1.0.0".into()));
-                m.insert("versionCode".into(), ObjField::Int(10000));
+                m.insert(
+                    "versionName".into(),
+                    ObjField::Str(self.apk_ver_name.clone()),
+                );
+                m.insert("versionCode".into(), ObjField::Int(self.apk_ver_code));
+                m.insert("packageName".into(), ObjField::Str(self.pkg_name.clone()));
                 self.make_jobj("android/content/pm/PackageInfo", ObjData::Map(m))
             }
+            "toCharsString" => {
+                let ch = self.apk_cert_hex.clone();
+                self.make_jstring(&ch)
+            }
             "getFilesDir" | "getCacheDir" | "getExternalFilesDir" => {
-                let sub = if m_nm.contains("Cache") { "cache" } else { "files" };
+                let sub = if m_nm.contains("Cache") {
+                    "cache"
+                } else {
+                    "files"
+                };
                 let path = format!("/data/data/{}/{}", self.pkg_name, sub);
                 self.make_jobj("java/io/File", ObjData::Str(path))
             }
@@ -601,8 +666,12 @@ impl<'a> EmuState<'a> {
         }
         let map_start = align_down(BASE + min_v);
         let map_end = align_up(BASE + max_v);
-        self.api
-            .mem_map(self.uc, map_start, (map_end - map_start) as usize, UC_PROT_ALL)?;
+        self.api.mem_map(
+            self.uc,
+            map_start,
+            (map_end - map_start) as usize,
+            UC_PROT_ALL,
+        )?;
 
         for s in &segs {
             let off = s.p_offset as usize;
@@ -717,20 +786,28 @@ impl<'a> EmuState<'a> {
         let javavm_vt = JNI_BASE + 0x100;
         self.jnienv_ptr = JNI_BASE + 0x200;
         let jnienv_vt = JNI_BASE + 0x1000;
-        let _ = self.api.mem_write(self.uc, self.javavm_ptr, &javavm_vt.to_le_bytes());
-        let _ = self.api.mem_write(self.uc, self.jnienv_ptr, &jnienv_vt.to_le_bytes());
+        let _ = self
+            .api
+            .mem_write(self.uc, self.javavm_ptr, &javavm_vt.to_le_bytes());
+        let _ = self
+            .api
+            .mem_write(self.uc, self.jnienv_ptr, &jnienv_vt.to_le_bytes());
 
         for i in 0..16u64 {
             let fn_addr = JNI_BASE + 0x4000 + i * 8;
             let _ = self.api.mem_write(self.uc, fn_addr, &RET.to_le_bytes());
-            let _ = self.api.mem_write(self.uc, javavm_vt + i * 8, &fn_addr.to_le_bytes());
+            let _ = self
+                .api
+                .mem_write(self.uc, javavm_vt + i * 8, &fn_addr.to_le_bytes());
             self.jni_handlers.insert(fn_addr, (true, i * 8));
         }
 
         for i in 0..256u64 {
             let fn_addr = JNI_BASE + 0x5000 + i * 8;
             let _ = self.api.mem_write(self.uc, fn_addr, &RET.to_le_bytes());
-            let _ = self.api.mem_write(self.uc, jnienv_vt + i * 8, &fn_addr.to_le_bytes());
+            let _ = self
+                .api
+                .mem_write(self.uc, jnienv_vt + i * 8, &fn_addr.to_le_bytes());
             self.jni_handlers.insert(fn_addr, (false, i * 8));
         }
     }
@@ -750,7 +827,9 @@ impl<'a> EmuState<'a> {
         if is_vm {
             if off == 32 || off == 48 {
                 // AttachCurrentThread / GetEnv
-                let _ = self.api.mem_write(self.uc, x1, &self.jnienv_ptr.to_le_bytes());
+                let _ = self
+                    .api
+                    .mem_write(self.uc, x1, &self.jnienv_ptr.to_le_bytes());
             }
             self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             return;
@@ -766,7 +845,8 @@ impl<'a> EmuState<'a> {
                 if self.verbose_jni {
                     println!("  [JNI FindClass] \"{}\" -> 0x{:x}", cname, tok);
                 }
-                self.jni_log.push((self.phase.clone(), format!("FindClass(\"{}\")", cname)));
+                self.jni_log
+                    .push((self.phase.clone(), format!("FindClass(\"{}\")", cname)));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tok);
             }
             248 => {
@@ -779,8 +859,10 @@ impl<'a> EmuState<'a> {
                 let tok = self.next_jobj;
                 self.next_jobj += 0x10;
                 self.jni_classes.insert(tok, cls.clone());
-                self.jni_log
-                    .push((self.phase.clone(), format!("GetObjectClass(0x{:x}) -> \"{}\"", x1, cls)));
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("GetObjectClass(0x{:x}) -> \"{}\"", x1, cls),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tok);
             }
             264 | 904 => {
@@ -794,10 +876,17 @@ impl<'a> EmuState<'a> {
                 let sg = self.read_cstr(x3, 512).unwrap_or_default();
                 let mid = self.next_mid;
                 self.next_mid += 8;
-                self.jni_mids.insert(mid, (cls_nm.clone(), mn.clone(), sg.clone()));
-                let tag = if off == 904 { "GetStaticMethodID" } else { "GetMethodID" };
-                self.jni_log
-                    .push((self.phase.clone(), format!("{}({}.{}{})", tag, cls_nm, mn, sg)));
+                self.jni_mids
+                    .insert(mid, (cls_nm.clone(), mn.clone(), sg.clone()));
+                let tag = if off == 904 {
+                    "GetStaticMethodID"
+                } else {
+                    "GetMethodID"
+                };
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("{}({}.{}{})", tag, cls_nm, mn, sg),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, mid);
             }
             752 | 1152 => {
@@ -811,9 +900,12 @@ impl<'a> EmuState<'a> {
                 let sg = self.read_cstr(x3, 512).unwrap_or_default();
                 let fid = self.next_fid;
                 self.next_fid += 8;
-                self.jni_fids.insert(fid, (cls_nm.clone(), fnm.clone(), sg.clone()));
-                self.jni_log
-                    .push((self.phase.clone(), format!("GetFieldID({}.{}:{})", cls_nm, fnm, sg)));
+                self.jni_fids
+                    .insert(fid, (cls_nm.clone(), fnm.clone(), sg.clone()));
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("GetFieldID({}.{}:{})", cls_nm, fnm, sg),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, fid);
             }
             912 | 920 | 928 => {
@@ -842,12 +934,26 @@ impl<'a> EmuState<'a> {
                 let val = match self.jni_objs.get(&x1) {
                     Some((_, ObjData::Map(m))) => match m.get(&fnm) {
                         Some(ObjField::Int(v)) => *v,
-                        _ => if fnm.contains("game_id") { 2131 } else { 1 },
+                        _ => {
+                            if fnm.contains("game_id") {
+                                2131
+                            } else {
+                                1
+                            }
+                        }
                     },
-                    _ => if fnm.contains("game_id") { 2131 } else { 1 },
+                    _ => {
+                        if fnm.contains("game_id") {
+                            2131
+                        } else {
+                            1
+                        }
+                    }
                 };
-                self.jni_log
-                    .push((self.phase.clone(), format!("GetIntField({}.{}) -> {}", cls_nm, fnm, val)));
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("GetIntField({}.{}) -> {}", cls_nm, fnm, val),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, val);
             }
             760 => {
@@ -865,8 +971,10 @@ impl<'a> EmuState<'a> {
                     _ => None,
                 };
                 let ret = if let Some(s) = sval {
-                    self.jni_log
-                        .push((self.phase.clone(), format!("GetObjectField({}.{}) -> {:?}", cls_nm, fnm, s)));
+                    self.jni_log.push((
+                        self.phase.clone(),
+                        format!("GetObjectField({}.{}) -> {:?}", cls_nm, fnm, s),
+                    ));
                     self.make_jstring(&s)
                 } else {
                     0
@@ -922,7 +1030,11 @@ impl<'a> EmuState<'a> {
                 }
                 for i in 0..cnt {
                     let mut rec = [0u8; 24];
-                    if self.api.mem_read(self.uc, x2 + (i as u64) * 24, &mut rec).is_err() {
+                    if self
+                        .api
+                        .mem_read(self.uc, x2 + (i as u64) * 24, &mut rec)
+                        .is_err()
+                    {
                         break;
                     }
                     let np = r_u64(&rec, 0);
@@ -932,7 +1044,10 @@ impl<'a> EmuState<'a> {
                     let sg = self.read_cstr(sp, 512).unwrap_or_default();
                     let fva = if fp >= BASE { fp - BASE } else { fp };
                     if self.verbose_jni {
-                        println!("    [{:02}] name='{}'  sig='{}'  fn=0x{:08x}", i, nm, sg, fva);
+                        println!(
+                            "    [{:02}] name='{}'  sig='{}'  fn=0x{:08x}",
+                            i, nm, sg, fva
+                        );
                     }
                     entries.push(NativeMethodEntry {
                         name: nm,
@@ -945,13 +1060,17 @@ impl<'a> EmuState<'a> {
                     table_va: x2.saturating_sub(BASE),
                     entries,
                 });
-                self.jni_log
-                    .push((self.phase.clone(), format!("RegisterNatives(\"{}\", count={})", cname, cnt)));
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("RegisterNatives(\"{}\", count={})", cname, cnt),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
             1752 => {
                 // GetJavaVM
-                let _ = self.api.mem_write(self.uc, x1, &self.javavm_ptr.to_le_bytes());
+                let _ = self
+                    .api
+                    .mem_write(self.uc, x1, &self.javavm_ptr.to_le_bytes());
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
             168 => {
@@ -963,10 +1082,15 @@ impl<'a> EmuState<'a> {
             }
             _ => {
                 if self.verbose_jni {
-                    println!("  [JNIEnv+{}] x1=0x{:x} x2=0x{:x} x3=0x{:x}", off, x1, x2, x3);
+                    println!(
+                        "  [JNIEnv+{}] x1=0x{:x} x2=0x{:x} x3=0x{:x}",
+                        off, x1, x2, x3
+                    );
                 }
-                self.jni_log
-                    .push((self.phase.clone(), format!("JNIEnv+{}(x1=0x{:x}, x2=0x{:x})", off, x1, x2)));
+                self.jni_log.push((
+                    self.phase.clone(),
+                    format!("JNIEnv+{}(x1=0x{:x}, x2=0x{:x})", off, x1, x2),
+                ));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
         }
@@ -985,7 +1109,8 @@ impl<'a> EmuState<'a> {
             "pthread_once" => {
                 if self.once_done.insert(x0) {
                     let _ = self.api.mem_write(self.uc, x0, &2u32.to_le_bytes());
-                    self.api.reg_write_u64(self.uc, UC_ARM64_REG_PC, self.once_tramp);
+                    self.api
+                        .reg_write_u64(self.uc, UC_ARM64_REG_PC, self.once_tramp);
                 } else {
                     self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
                 }
@@ -995,7 +1120,9 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, p);
             }
             "calloc" => {
-                let sz = (x0 as usize).saturating_mul(x1 as usize).min(16 * 1024 * 1024);
+                let sz = (x0 as usize)
+                    .saturating_mul(x1 as usize)
+                    .min(16 * 1024 * 1024);
                 let p = self.alloc(sz);
                 if sz > 0 {
                     let zeros = vec![0u8; sz];
@@ -1007,7 +1134,11 @@ impl<'a> EmuState<'a> {
                 let new_sz = (x1 as usize).min(16 * 1024 * 1024);
                 let p = self.alloc(new_sz);
                 if x0 != 0 && new_sz > 0 {
-                    let old_sz = self.alloc_sizes.get(&x0).copied().unwrap_or(new_sz.min(4096));
+                    let old_sz = self
+                        .alloc_sizes
+                        .get(&x0)
+                        .copied()
+                        .unwrap_or(new_sz.min(4096));
                     let cp = old_sz.min(new_sz);
                     let data = self.read_bytes(x0, cp);
                     if !data.is_empty() {
@@ -1044,7 +1175,13 @@ impl<'a> EmuState<'a> {
                 if n >= 64 && x0 != 0 {
                     let hdr = self.read_bytes(x0, 4);
                     if hdr == [0x23, 0x06, 0x22, 0x20] {
-                        let cap = self.alloc_sizes.get(&x0).copied().unwrap_or(n).max(n).min(8 * 1024 * 1024);
+                        let cap = self
+                            .alloc_sizes
+                            .get(&x0)
+                            .copied()
+                            .unwrap_or(n)
+                            .max(n)
+                            .min(8 * 1024 * 1024);
                         let blob = self.read_bytes(x0, cap);
                         self.objvm_captured.push((x0, blob));
                     }
@@ -1067,7 +1204,10 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
             }
             "strlen" => {
-                let n = self.read_cstr(x0, 65536).map(|s| s.len() as u64).unwrap_or(0);
+                let n = self
+                    .read_cstr(x0, 65536)
+                    .map(|s| s.len() as u64)
+                    .unwrap_or(0);
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, n);
             }
             "strcpy" | "__strcpy_chk" => {
@@ -1112,16 +1252,30 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
             }
             "strchr" | "__strchr_chk" => {
-                let lim = if name == "__strchr_chk" && x2 != 0 { (x2 as usize).min(4096) } else { 4096 };
+                let lim = if name == "__strchr_chk" && x2 != 0 {
+                    (x2 as usize).min(4096)
+                } else {
+                    4096
+                };
                 let s = self.read_cstr(x0, lim).unwrap_or_default();
                 let needle = (x1 & 0xFF) as u8;
-                let res = s.as_bytes().iter().position(|&b| b == needle).map(|i| x0 + i as u64).unwrap_or(0);
+                let res = s
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| b == needle)
+                    .map(|i| x0 + i as u64)
+                    .unwrap_or(0);
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
             }
             "strrchr" => {
                 let s = self.read_cstr(x0, 4096).unwrap_or_default();
                 let needle = (x1 & 0xFF) as u8;
-                let res = s.as_bytes().iter().rposition(|&b| b == needle).map(|i| x0 + i as u64).unwrap_or(0);
+                let res = s
+                    .as_bytes()
+                    .iter()
+                    .rposition(|&b| b == needle)
+                    .map(|i| x0 + i as u64)
+                    .unwrap_or(0);
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, res);
             }
             "strstr" => {
@@ -1139,17 +1293,22 @@ impl<'a> EmuState<'a> {
                     "ro.product.model" => "2210132C",
                     "ro.product.brand" => "Xiaomi",
                     "ro.hardware" => "qcom",
-                    "ro.build.fingerprint" => "Xiaomi/nuwa/nuwa:13/TKQ1.220905.001/V14.0:user/release-keys",
+                    "ro.build.fingerprint" => {
+                        "Xiaomi/nuwa/nuwa:13/TKQ1.220905.001/V14.0:user/release-keys"
+                    }
                     _ => "",
                 };
-                self.props_queried.push((self.phase.clone(), key, val.to_string()));
+                self.props_queried
+                    .push((self.phase.clone(), key, val.to_string()));
                 if x1 != 0 {
                     self.write_cstr(x1, val);
                 }
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, val.len() as u64);
+                self.api
+                    .reg_write_u64(self.uc, UC_ARM64_REG_X0, val.len() as u64);
             }
             "getauxval" => {
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, if x0 == 16 { 0x1FF } else { 0 });
+                self.api
+                    .reg_write_u64(self.uc, UC_ARM64_REG_X0, if x0 == 16 { 0x1FF } else { 0 });
             }
             "getpagesize" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 4096),
             "getcwd" => {
@@ -1159,12 +1318,17 @@ impl<'a> EmuState<'a> {
                 }
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x0);
             }
-            "mktime" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000),
+            "mktime" => self
+                .api
+                .reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000),
             "time" => {
                 if x0 != 0 {
-                    let _ = self.api.mem_write(self.uc, x0, &1_735_130_000u64.to_le_bytes());
+                    let _ = self
+                        .api
+                        .mem_write(self.uc, x0, &1_735_130_000u64.to_le_bytes());
                 }
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000);
+                self.api
+                    .reg_write_u64(self.uc, UC_ARM64_REG_X0, 1_735_130_000);
             }
             "gettimeofday" => {
                 if x0 != 0 {
@@ -1213,7 +1377,11 @@ impl<'a> EmuState<'a> {
                 } else {
                     let p = self.read_cstr(x0, 256).unwrap_or_default();
                     let mode = self.read_cstr(x1, 16).unwrap_or_else(|| "r".into());
-                    let flags = if mode.contains('w') || mode.contains('a') { 0x40 } else { 0 };
+                    let flags = if mode.contains('w') || mode.contains('a') {
+                        0x40
+                    } else {
+                        0
+                    };
                     let fd = self.vfs_open(&p, flags);
                     if fd >= 0 {
                         let fp = self.alloc(16);
@@ -1233,7 +1401,11 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
             "fread" => {
-                let fd = if x3 != 0 { self.read_u64_mem(x3).unwrap_or(u64::MAX) } else { u64::MAX };
+                let fd = if x3 != 0 {
+                    self.read_u64_mem(x3).unwrap_or(u64::MAX)
+                } else {
+                    u64::MAX
+                };
                 let total = (x1 as usize).saturating_mul(x2 as usize);
                 let out_cnt = if total == 0 {
                     0u64
@@ -1251,7 +1423,11 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out_cnt);
             }
             "fgets" => {
-                let fd = if x2 != 0 { self.read_u64_mem(x2).unwrap_or(u64::MAX) } else { u64::MAX };
+                let fd = if x2 != 0 {
+                    self.read_u64_mem(x2).unwrap_or(u64::MAX)
+                } else {
+                    u64::MAX
+                };
                 let ret = if let Some((_, data, pos)) = self.open_fds.get_mut(&fd) {
                     if *pos >= data.len() {
                         0u64
@@ -1273,12 +1449,18 @@ impl<'a> EmuState<'a> {
             }
             "access" => {
                 let p = self.read_cstr(x0, 256).unwrap_or_default();
-                self.vfs_log.push((self.phase.clone(), "access", p.clone(), x1));
-                let r = if self.deep && self.vfs_files.contains_key(&p) { 0u64 } else { (-1i64) as u64 };
+                self.vfs_log
+                    .push((self.phase.clone(), "access", p.clone(), x1));
+                let r = if self.deep && self.vfs_files.contains_key(&p) {
+                    0u64
+                } else {
+                    (-1i64) as u64
+                };
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, r);
             }
             "stat" | "lstat" => {
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, (-1i64) as u64);
+                self.api
+                    .reg_write_u64(self.uc, UC_ARM64_REG_X0, (-1i64) as u64);
             }
             "dlopen" => {
                 let p = self.read_cstr(x0, 256).unwrap_or_default();
@@ -1293,7 +1475,11 @@ impl<'a> EmuState<'a> {
             "__android_log_print" => {
                 let tag = self.read_cstr(x1, 128).unwrap_or_default();
                 let fmt = self.read_cstr(x2, 256).unwrap_or_default();
-                let msg = if fmt == "%s" { self.read_cstr(x3, 512).unwrap_or(fmt.clone()) } else { fmt };
+                let msg = if fmt == "%s" {
+                    self.read_cstr(x3, 512).unwrap_or(fmt.clone())
+                } else {
+                    fmt
+                };
                 self.android_logs.push((self.phase.clone(), tag, msg));
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
@@ -1307,9 +1493,14 @@ impl<'a> EmuState<'a> {
                     let _ = self.api.mem_write(self.uc, x0, &out);
                 }
                 if !fmt.is_empty() {
-                    self.android_logs.push((self.phase.clone(), "ACE_FMT".into(), fmt));
+                    self.android_logs
+                        .push((self.phase.clone(), "ACE_FMT".into(), fmt));
                 }
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out.len().saturating_sub(1) as u64);
+                self.api.reg_write_u64(
+                    self.uc,
+                    UC_ARM64_REG_X0,
+                    out.len().saturating_sub(1) as u64,
+                );
             }
             "sscanf" => {
                 let src = self.read_cstr(x0, 512).unwrap_or_default();
@@ -1319,11 +1510,14 @@ impl<'a> EmuState<'a> {
                     x3,
                     self.api.reg_read_u64(self.uc, UC_ARM64_REG_X4),
                     self.api.reg_read_u64(self.uc, UC_ARM64_REG_X5),
-                    self.api.reg_read_u64(self.uc, crate::unicorn_ffi::UC_ARM64_REG_X6),
-                    self.api.reg_read_u64(self.uc, crate::unicorn_ffi::UC_ARM64_REG_X7),
+                    self.api
+                        .reg_read_u64(self.uc, crate::unicorn_ffi::UC_ARM64_REG_X6),
+                    self.api
+                        .reg_read_u64(self.uc, crate::unicorn_ffi::UC_ARM64_REG_X7),
                 ];
                 let matched = emulate_maps_sscanf(self, &src, &fmt, &out_ptrs);
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, matched as u64);
+                self.api
+                    .reg_write_u64(self.uc, UC_ARM64_REG_X0, matched as u64);
             }
             "snprintf" | "sprintf" | "__snprintf_chk" => {
                 let (fmt_ptr, lim) = if name == "__snprintf_chk" {
@@ -1340,7 +1534,11 @@ impl<'a> EmuState<'a> {
                     out.push(0);
                     let _ = self.api.mem_write(self.uc, x0, &out);
                 }
-                self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, out.len().saturating_sub(1) as u64);
+                self.api.reg_write_u64(
+                    self.uc,
+                    UC_ARM64_REG_X0,
+                    out.len().saturating_sub(1) as u64,
+                );
             }
             "fwrite" => {
                 let cnt = (x1 as usize).saturating_mul(x2 as usize).min(256);
@@ -1348,7 +1546,8 @@ impl<'a> EmuState<'a> {
                     let raw = self.read_bytes(x0, cnt);
                     if !raw.is_empty() {
                         let msg = String::from_utf8_lossy(&raw).trim().to_string();
-                        self.android_logs.push((self.phase.clone(), "LOG_FILE".into(), msg));
+                        self.android_logs
+                            .push((self.phase.clone(), "LOG_FILE".into(), msg));
                     }
                 }
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, x2);
@@ -1363,10 +1562,13 @@ impl<'a> EmuState<'a> {
                 let _ = self.api.mem_write(self.uc, tm_buf, &tm);
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, tm_buf);
             }
-            "rand" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0x1234_5678),
+            "rand" => self
+                .api
+                .reg_write_u64(self.uc, UC_ARM64_REG_X0, 0x1234_5678),
             "pthread_create" => {
                 let entry_va = if x2 >= BASE { x2 - BASE } else { x2 };
-                self.threads_spawned.push((self.phase.clone(), entry_va, x3));
+                self.threads_spawned
+                    .push((self.phase.clone(), entry_va, x3));
                 if x0 != 0 {
                     let tid = 0x77000 + self.threads_spawned.len() as u64;
                     let _ = self.api.mem_write(self.uc, x0, &tid.to_le_bytes());
@@ -1374,7 +1576,11 @@ impl<'a> EmuState<'a> {
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0);
             }
             "__cxa_guard_acquire" => {
-                let ret = if self.guard_done.insert(x0) { 1u64 } else { 0u64 };
+                let ret = if self.guard_done.insert(x0) {
+                    1u64
+                } else {
+                    0u64
+                };
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
             }
             "__cxa_guard_release" | "__cxa_guard_abort" => {
@@ -1395,7 +1601,9 @@ impl<'a> EmuState<'a> {
                 let v = self.tls_keys.get(&x0).copied().unwrap_or(0);
                 self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, v);
             }
-            "__errno" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, self.errno_ptr),
+            "__errno" => self
+                .api
+                .reg_write_u64(self.uc, UC_ARM64_REG_X0, self.errno_ptr),
             "getpid" | "gettid" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 12345),
             "getenv" => self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, 0),
             "__cxa_atexit"
@@ -1568,7 +1776,13 @@ impl<'a> EmuState<'a> {
         self.api.reg_write_u64(self.uc, UC_ARM64_REG_X0, ret);
     }
 
-    fn call(&mut self, phase: &str, va: u64, args: &[u64], max_insns: usize) -> (Option<u64>, Option<String>) {
+    fn call(
+        &mut self,
+        phase: &str,
+        va: u64,
+        args: &[u64],
+        max_insns: usize,
+    ) -> (Option<u64>, Option<String>) {
         self.phase = phase.to_string();
         let sp = STACK_BASE + (STACK_SIZE as u64) - 0x4000;
         self.api.reg_write_u64(self.uc, UC_ARM64_REG_SP, sp);
@@ -1592,19 +1806,49 @@ impl<'a> EmuState<'a> {
     }
 }
 
-extern "C" fn cb_stub(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
-    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
-    st.handle_stub(address);
+extern "C" fn cb_stub(uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(user_data.cast::<EmuState<'_>>()) };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        st.handle_stub(address);
+    }))
+    .is_err()
+    {
+        st.cb_panicked = true;
+        st.api.emu_stop(uc);
+    }
 }
 
-extern "C" fn cb_jni(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
-    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
-    st.handle_jni(address);
+extern "C" fn cb_jni(uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(user_data.cast::<EmuState<'_>>()) };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        st.handle_jni(address);
+    }))
+    .is_err()
+    {
+        st.cb_panicked = true;
+        st.api.emu_stop(uc);
+    }
 }
 
-extern "C" fn cb_intr(_uc: UcHandle, _intno: u32, user_data: *mut c_void) {
-    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
-    st.handle_intr();
+extern "C" fn cb_intr(uc: UcHandle, _intno: u32, user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(user_data.cast::<EmuState<'_>>()) };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        st.handle_intr();
+    }))
+    .is_err()
+    {
+        st.cb_panicked = true;
+        st.api.emu_stop(uc);
+    }
 }
 
 extern "C" fn cb_unmapped(
@@ -1626,39 +1870,59 @@ extern "C" fn cb_watch(
     value: i64,
     user_data: *mut c_void,
 ) {
-    let st = unsafe { &mut *(user_data as *mut EmuState<'_>) };
-    let pc = st.api.reg_read_u64(uc, UC_ARM64_REG_PC);
-    st.watch_hits
-        .push((pc.saturating_sub(BASE), address.saturating_sub(BASE), size, value));
+    if user_data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(user_data.cast::<EmuState<'_>>()) };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pc = st.api.reg_read_u64(uc, UC_ARM64_REG_PC);
+        st.watch_hits.push((
+            pc.saturating_sub(BASE),
+            address.saturating_sub(BASE),
+            size,
+            value,
+        ));
+    }))
+    .is_err()
+    {
+        st.cb_panicked = true;
+        st.api.emu_stop(uc);
+    }
 }
 
-pub fn introspect_bytes(
+#[allow(clippy::too_many_arguments)]
+pub fn introspect_bytes_ext(
     raw: &[u8],
     deep: bool,
     pkg_name: &str,
     assets_dir: Option<&str>,
     watch_ranges: &[(u64, u64)],
     verbose_jni: bool,
+    capture_mmap: bool,
+    run_threads: bool,
     unicorn_lib: Option<&str>,
 ) -> Result<EmuIntrospection, String> {
-    introspect_bytes_ext(
+    introspect_bytes_with_apk_ctx(
         raw,
         deep,
         pkg_name,
         assets_dir,
+        None,
         watch_ranges,
         verbose_jni,
-        deep,
-        false,
+        capture_mmap,
+        run_threads,
         unicorn_lib,
     )
 }
 
-pub fn introspect_bytes_ext(
+#[allow(clippy::too_many_arguments)]
+pub fn introspect_bytes_with_apk_ctx(
     raw: &[u8],
     deep: bool,
     pkg_name: &str,
     assets_dir: Option<&str>,
+    apk_ctx: Option<&ApkMockContext>,
     watch_ranges: &[(u64, u64)],
     verbose_jni: bool,
     capture_mmap: bool,
@@ -1680,7 +1944,13 @@ pub fn introspect_bytes_ext(
     api.reg_write_u64(uc, UC_ARM64_REG_TPIDR_EL0, TLS_BASE);
 
     let once_tramp = STUB_BASE + 0xF0000;
-    let tramp: [u32; 5] = [0xA9BF_7BFD, 0xD63F_0020, 0xD280_0000, 0xA8C1_7BFD, 0xD65F_03C0];
+    let tramp: [u32; 5] = [
+        0xA9BF_7BFD,
+        0xD63F_0020,
+        0xD280_0000,
+        0xA8C1_7BFD,
+        0xD65F_03C0,
+    ];
     let mut tb = [0u8; 20];
     for (i, ins) in tramp.iter().enumerate() {
         tb[i * 4..(i + 1) * 4].copy_from_slice(&ins.to_le_bytes());
@@ -1732,10 +2002,20 @@ pub fn introspect_bytes_ext(
         unhandled_imports: BTreeSet::new(),
         watch_hits: Vec::new(),
         objvm_captured: Vec::new(),
+        apk_ver_name: apk_ctx
+            .and_then(|c| c.version_name.clone())
+            .unwrap_or_else(|| "1.0.0".into()),
+        apk_ver_code: apk_ctx.and_then(|c| c.version_code).unwrap_or(10000),
+        apk_cert_hex: apk_ctx
+            .and_then(|c| c.cert_chars_hex.clone())
+            .unwrap_or_else(|| "3082023d308201a6a003020102020412345678".into()),
+        cb_panicked: false,
     });
 
-    if deep {
-        state.init_vfs(assets_dir);
+    let empty_extra = BTreeMap::new();
+    let extra_vfs = apk_ctx.map(|c| &c.extra_vfs_assets).unwrap_or(&empty_extra);
+    if deep || !extra_vfs.is_empty() || assets_dir.is_some() {
+        state.init_vfs(assets_dir, extra_vfs);
     }
     state.load_elf(&elf)?;
     state.setup_jni();
@@ -1778,14 +2058,18 @@ pub fn introspect_bytes_ext(
                     continue;
                 }
                 let off = seg.p_offset as usize;
-                let fsz = (seg.p_filesz as usize).min(raw.len().saturating_sub(off)).min(msz);
+                let fsz = (seg.p_filesz as usize)
+                    .min(raw.len().saturating_sub(off))
+                    .min(msz);
                 let mut i = 0usize;
                 while i < msz {
                     let b = guest_bytes[i];
                     if (0x20..0x7F).contains(&b) {
                         let start = i;
                         let mut changed = false;
-                        while i < msz && ((0x20..0x7F).contains(&guest_bytes[i]) || guest_bytes[i] == b'\t') {
+                        while i < msz
+                            && ((0x20..0x7F).contains(&guest_bytes[i]) || guest_bytes[i] == b'\t')
+                        {
                             let orig = if i < fsz { raw[off + i] } else { 0 };
                             if guest_bytes[i] != orig {
                                 changed = true;
@@ -1932,7 +2216,9 @@ pub fn introspect_bytes_ext(
     if capture_mmap {
         for (caddr, cbytes) in &state.objvm_captured {
             for item in scan_and_parse_objvm_containers(cbytes, *caddr) {
-                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| x.code_size == item.code_size && x.exports.len() == item.exports.len()) {
+                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| {
+                    x.code_size == item.code_size && x.exports.len() == item.exports.len()
+                }) {
                     objvm_containers.push(item);
                 }
             }
@@ -1941,7 +2227,9 @@ pub fn introspect_bytes_ext(
         if heap_used >= 64 {
             let heap_bytes = state.read_bytes(HEAP_BASE, heap_used);
             for item in scan_and_parse_objvm_containers(&heap_bytes, HEAP_BASE) {
-                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| x.code_size == item.code_size && x.exports.len() == item.exports.len()) {
+                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| {
+                    x.code_size == item.code_size && x.exports.len() == item.exports.len()
+                }) {
                     objvm_containers.push(item);
                 }
             }
@@ -1950,7 +2238,9 @@ pub fn introspect_bytes_ext(
             let cap_len = (msz as usize).min(4 * 1024 * 1024);
             let bytes = state.read_bytes(maddr, cap_len);
             for item in scan_and_parse_objvm_containers(&bytes, maddr) {
-                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| x.code_size == item.code_size && x.exports.len() == item.exports.len()) {
+                if !objvm_containers.iter().any(|x: &ObjVmContainerDump| {
+                    x.code_size == item.code_size && x.exports.len() == item.exports.len()
+                }) {
                     objvm_containers.push(item);
                 }
             }
@@ -1961,15 +2251,22 @@ pub fn introspect_bytes_ext(
             let mut module_ptrs = Vec::new();
             let mut off = 0usize;
             while off + 4 <= bytes.len() {
-                let w = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                let w = u32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
                 if w == 0xD400_0001 {
                     svc_vas.push(maddr + off as u64);
                 }
                 // STP X29, X30, [SP, #imm]! / PACIASP (0xD503233F)
-                if w == 0xD503_233F || (w & 0xFFC0_7FFF) == 0xA980_7BFD || (w & 0xFFC0_7FFF) == 0xA900_7BFD {
-                    if code_prologues.len() < 128 {
-                        code_prologues.push(maddr + off as u64);
-                    }
+                if (w == 0xD503_233F
+                    || (w & 0xFFC0_7FFF) == 0xA980_7BFD
+                    || (w & 0xFFC0_7FFF) == 0xA900_7BFD)
+                    && code_prologues.len() < 128
+                {
+                    code_prologues.push(maddr + off as u64);
                 }
                 off += 4;
             }
@@ -2112,7 +2409,10 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
 
     let mut scan = 0usize;
     while scan + 48 <= buf.len() {
-        let Some(rel_hit) = buf[scan..].windows(4).position(|w| w == [0x23, 0x06, 0x22, 0x20]) else {
+        let Some(rel_hit) = buf[scan..]
+            .windows(4)
+            .position(|w| w == [0x23, 0x06, 0x22, 0x20])
+        else {
             break;
         };
         scan += rel_hit;
@@ -2121,14 +2421,30 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
         }
         let mut p = scan;
         let _magic = rd_u32(buf, &mut p).unwrap_or(0);
-        let Some(arch_tag1) = rd_u32(buf, &mut p) else { break };
-        let Some(arch_tag2) = rd_u32(buf, &mut p) else { break };
-        let Some(arch_tag3) = rd_u32(buf, &mut p) else { break };
-        let Some(entry_or_ver) = rd_u32(buf, &mut p) else { break };
-        let Some(n_kv) = rd_u32(buf, &mut p) else { break };
-        let Some(n_imp) = rd_u32(buf, &mut p) else { break };
-        let Some(n_exp) = rd_u32(buf, &mut p) else { break };
-        let Some(n_rel) = rd_u32(buf, &mut p) else { break };
+        let Some(arch_tag1) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(arch_tag2) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(arch_tag3) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(entry_or_ver) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(n_kv) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(n_imp) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(n_exp) = rd_u32(buf, &mut p) else {
+            break;
+        };
+        let Some(n_rel) = rd_u32(buf, &mut p) else {
+            break;
+        };
 
         if n_kv > 4096 || n_imp > 4096 || n_exp > 16384 || n_rel > 131072 {
             scan += 1;
@@ -2136,7 +2452,8 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
         }
 
         let mut ok = true;
-        let mut kv_pairs = Vec::with_capacity(n_kv as usize);
+        let rem_words = buf.len().saturating_sub(p) / 8;
+        let mut kv_pairs = Vec::with_capacity((n_kv as usize).min(rem_words));
         for _ in 0..n_kv {
             if let (Some(k), Some(v)) = (rd_u32(buf, &mut p), rd_u32(buf, &mut p)) {
                 kv_pairs.push((k, v));
@@ -2150,7 +2467,7 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
             continue;
         }
 
-        let mut imports = Vec::with_capacity(n_imp as usize);
+        let mut imports = Vec::with_capacity((n_imp as usize).min(buf.len().saturating_sub(p) / 8));
         for _ in 0..n_imp {
             if let (Some(id), Some(name)) = (rd_u32(buf, &mut p), rd_enc_str(buf, &mut p, 255)) {
                 imports.push(ObjVmImport { id, name });
@@ -2164,14 +2481,19 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
             continue;
         }
 
-        let mut exports = Vec::with_capacity(n_exp as usize);
+        let mut exports =
+            Vec::with_capacity((n_exp as usize).min(buf.len().saturating_sub(p) / 12));
         for _ in 0..n_exp {
             if let (Some(name), Some(start_off), Some(size)) = (
                 rd_enc_str(buf, &mut p, 512),
                 rd_u32(buf, &mut p),
                 rd_u32(buf, &mut p),
             ) {
-                exports.push(ObjVmExport { name, start_off, size });
+                exports.push(ObjVmExport {
+                    name,
+                    start_off,
+                    size,
+                });
             } else {
                 ok = false;
                 break;
@@ -2182,7 +2504,7 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
             continue;
         }
 
-        let mut relocs = Vec::with_capacity(n_rel as usize);
+        let mut relocs = Vec::with_capacity((n_rel as usize).min(buf.len().saturating_sub(p) / 8));
         for _ in 0..n_rel {
             if let (Some(a), Some(b)) = (rd_u32(buf, &mut p), rd_u32(buf, &mut p)) {
                 relocs.push((a, b));
@@ -2320,13 +2642,20 @@ fn scan_and_parse_objvm_containers(buf: &[u8], base_addr: u64) -> Vec<ObjVmConta
 
 /// Write captured runtime `mmap`/JIT regions and `ObjVM` (`0x20220223`) containers to disk,
 /// emit Markdown reports, and generate an IDA 9.x segment & symbol loader script (`<stem>_ida_load_mmap.py`).
-pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Result<usize, String> {
+pub fn save_mmap_dumps(
+    res: &EmuIntrospection,
+    out_dir: &Path,
+    stem: &str,
+) -> Result<usize, String> {
     if res.mmap_dumps.is_empty() && res.objvm_containers.is_empty() {
         return Ok(0);
     }
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {}", e))?;
+    crate::cli::ensure_dir_writable(out_dir)?;
 
-    let mut md = format!("# `{}` 运行时 `mmap` 内存区快照与后台线程内省报告\n\n", stem);
+    let mut md = format!(
+        "# `{}` 运行时 `mmap` 内存区快照与后台线程内省报告\n\n",
+        stem
+    );
     if !res.thread_details.is_empty() {
         md.push_str("## 一、后台线程创建与 C++ 虚表真实入口解析\n\n");
         md.push_str("| Phase | Trampoline VA | `arg` 指针 | C++ `vtable` VA | `vtable[2]` 真实业务 VA | 线程名 (`arg+24`) | 微执行 |\n|---|---|---|---|---|---|---|\n");
@@ -2370,7 +2699,7 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
     for (i, d) in res.mmap_dumps.iter().enumerate() {
         let bin_name = format!("{}_mmap_0x{:08x}_0x{:x}.bin", stem, d.addr, d.size);
         let bin_path = out_dir.join(&bin_name);
-        std::fs::write(&bin_path, &d.data).map_err(|e| format!("write {}: {}", bin_name, e))?;
+        crate::cli::atomic_write_bytes(&bin_path, &d.data)?;
         md.push_str(&format!(
             "| {} | `0x{:08x}` | `0x{:x}` ({} B) | {} | {} | {} | {} | `{}` |\n",
             i + 1,
@@ -2397,8 +2726,15 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
     md.push('\n');
 
     for d in &res.mmap_dumps {
-        if !d.svc_vas.is_empty() || !d.module_ptrs.is_empty() || !d.strings.is_empty() || !d.code_prologues.is_empty() {
-            md.push_str(&format!("### 区域 `0x{:08x}` (`0x{:x}` B) 内部结构摘要\n\n", d.addr, d.size));
+        if !d.svc_vas.is_empty()
+            || !d.module_ptrs.is_empty()
+            || !d.strings.is_empty()
+            || !d.code_prologues.is_empty()
+        {
+            md.push_str(&format!(
+                "### 区域 `0x{:08x}` (`0x{:x}` B) 内部结构摘要\n\n",
+                d.addr, d.size
+            ));
             if !d.svc_vas.is_empty() {
                 let svs = d
                     .svc_vas
@@ -2417,7 +2753,11 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                     .map(|v| format!("`0x{:08x}`", v))
                     .collect::<Vec<_>>()
                     .join(", ");
-                md.push_str(&format!("- **疑似 AArch64 函数序言（共 {} 处）**：{}\n", d.code_prologues.len(), ps));
+                md.push_str(&format!(
+                    "- **疑似 AArch64 函数序言（共 {} 处）**：{}\n",
+                    d.code_prologues.len(),
+                    ps
+                ));
             }
             if !d.module_ptrs.is_empty() {
                 let mp = d
@@ -2437,7 +2777,11 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                     .map(|s| format!("`{}`", s.replace('`', "'")))
                     .collect::<Vec<_>>()
                     .join(", ");
-                md.push_str(&format!("- **内部明文串（展示前 48/{} 条）**：{}\n", d.strings.len(), ss));
+                md.push_str(&format!(
+                    "- **内部明文串（展示前 48/{} 条）**：{}\n",
+                    d.strings.len(),
+                    ss
+                ));
             }
             md.push('\n');
         }
@@ -2472,10 +2816,13 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
 
     // Emit full ObjVM (`0x20220223`) container dump, decrypted export/import tables, and IDA symbol bindings!
     if !res.objvm_containers.is_empty() {
-        let mut vmd = format!("# `{}` ObjVM (`0x20220623`) 字节码容器与全量符号还原报告\n\n", stem);
+        let mut vmd = format!(
+            "# `{}` ObjVM (`0x20220623`) 字节码容器与全量符号还原报告\n\n",
+            stem
+        );
         for (ci, c) in res.objvm_containers.iter().enumerate() {
             let cbin = format!("{}_objvm_container_{}.bin", stem, ci);
-            let _ = std::fs::write(out_dir.join(&cbin), &c.raw_container);
+            crate::cli::atomic_write_bytes(&out_dir.join(&cbin), &c.raw_container)?;
 
             // Match runtime mmap base whose size >= c.code_size (e.g. `0x5f002000` for `0x37f90` image)
             let code_base = res
@@ -2545,10 +2892,22 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                     let clean_sec: String = sec
                         .name
                         .chars()
-                        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' })
+                        .map(|ch| {
+                            if ch.is_ascii_alphanumeric() || ch == '_' {
+                                ch
+                            } else {
+                                '_'
+                            }
+                        })
                         .collect();
-                    let sbin = format!("{}_objvm_c{}_sec{}_{}.bin", stem, ci, si, clean_sec.trim_matches('_'));
-                    let _ = std::fs::write(out_dir.join(&sbin), &sec.data);
+                    let sbin = format!(
+                        "{}_objvm_c{}_sec{}_{}.bin",
+                        stem,
+                        ci,
+                        si,
+                        clean_sec.trim_matches('_')
+                    );
+                    crate::cli::atomic_write_bytes(&out_dir.join(&sbin), &sec.data)?;
                     let hx16: String = sec
                         .data
                         .iter()
@@ -2591,17 +2950,31 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                     .copied()
                     .unwrap_or(c.code_size as u32);
                 let (sym_label, fsz) = if let Some((ename, esz)) = exp_name_map.get(&fstart) {
-                    (ename.clone(), if *esz > 0 { *esz } else { fend.saturating_sub(fstart) })
+                    (
+                        ename.clone(),
+                        if *esz > 0 {
+                            *esz
+                        } else {
+                            fend.saturating_sub(fstart)
+                        },
+                    )
                 } else if fstart == 0 {
                     (
                         format!(
                             "objvm_{}_entry_000000",
-                            if c.tail_module.is_empty() { "mod" } else { &c.tail_module }
+                            if c.tail_module.is_empty() {
+                                "mod"
+                            } else {
+                                &c.tail_module
+                            }
                         ),
                         fend.saturating_sub(fstart),
                     )
                 } else {
-                    (format!("objvm_fn_{:06x}", fstart), fend.saturating_sub(fstart))
+                    (
+                        format!("objvm_fn_{:06x}", fstart),
+                        fend.saturating_sub(fstart),
+                    )
                 };
                 let rva = code_base + (fstart as u64);
                 let deg = in_deg.get(&fstart).copied().unwrap_or(0);
@@ -2619,7 +2992,11 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                 let ext_str = if ext_calls.is_empty() {
                     "—".to_string()
                 } else {
-                    ext_calls.iter().map(|s| format!("`{}`", s)).collect::<Vec<_>>().join(", ")
+                    ext_calls
+                        .iter()
+                        .map(|s| format!("`{}`", s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
 
                 vmd.push_str(&format!(
@@ -2636,7 +3013,13 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
 
                 let clean_sym: String = sym_label
                     .chars()
-                    .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' })
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '_' {
+                            ch
+                        } else {
+                            '_'
+                        }
+                    })
                     .collect();
                 if !clean_sym.is_empty() {
                     ida_py.push_str(&format!(
@@ -2692,20 +3075,28 @@ pub fn save_mmap_dumps(res: &EmuIntrospection, out_dir: &Path, stem: &str) -> Re
                 vmd.push_str("| 排名 | Handler ID | 占比 | 命中指令数 |\n|---:|---:|---:|---:|\n");
                 for (rk, (hid, cnt)) in freq_vec.iter().take(40).enumerate() {
                     let pct = (*cnt as f64) * 100.0 / (c.handler_ids.len() as f64);
-                    vmd.push_str(&format!("| {} | `{}` (`0x{:04x}`) | {:.2}% | {} |\n", rk + 1, hid, hid, pct, cnt));
+                    vmd.push_str(&format!(
+                        "| {} | `{}` (`0x{:04x}`) | {:.2}% | {} |\n",
+                        rk + 1,
+                        hid,
+                        hid,
+                        pct,
+                        cnt
+                    ));
                 }
                 vmd.push('\n');
             }
         }
         let vmd_path = out_dir.join(format!("{}_objvm_functions.md", stem));
-        std::fs::write(&vmd_path, vmd).map_err(|e| format!("write objvm md: {}", e))?;
+        crate::cli::atomic_write_bytes(&vmd_path, vmd.as_bytes())?;
     }
 
-    std::fs::write(&md_path, md).map_err(|e| format!("write md: {}", e))?;
-    std::fs::write(&py_path, ida_py).map_err(|e| format!("write py: {}", e))?;
+    crate::cli::atomic_write_bytes(&md_path, md.as_bytes())?;
+    crate::cli::atomic_write_bytes(&py_path, ida_py.as_bytes())?;
     Ok(res.mmap_dumps.len())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_emu_cli(
     so_path: &str,
     deep: bool,
@@ -2715,8 +3106,8 @@ pub fn run_emu_cli(
     dump_jit_dir: Option<&str>,
     run_threads: bool,
     unicorn_lib: Option<&str>,
-) {
-    let raw = std::fs::read(so_path).expect("failed to read SO file");
+) -> Result<(), String> {
+    let raw = std::fs::read(so_path).map_err(|e| format!("failed to read '{}': {}", so_path, e))?;
     let res = introspect_bytes_ext(
         &raw,
         deep,
@@ -2727,17 +3118,18 @@ pub fn run_emu_cli(
         deep || dump_jit_dir.is_some(),
         run_threads,
         unicorn_lib,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("emu error: {}", e);
-        std::process::exit(1);
-    });
+    )?;
 
-    println!("\n=== Pure-Rust Unicorn Emulation Summary ({}) ===", so_path);
+    println!(
+        "\n=== Pure-Rust Unicorn Emulation Summary ({}) ===",
+        so_path
+    );
     println!("  init_errors:   {}", res.init_errors);
     println!(
         "  JNI_OnLoad:    {} (err={:?})",
-        res.onload_ret.map(|v| format!("0x{:x}", v)).unwrap_or_else(|| "None".into()),
+        res.onload_ret
+            .map(|v| format!("0x{:x}", v))
+            .unwrap_or_else(|| "None".into()),
         res.onload_err
     );
     println!("  JNI tables:    {}", res.registered_natives.len());
@@ -2790,25 +3182,76 @@ pub fn run_emu_cli(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "target".into());
-        match save_mmap_dumps(&res, Path::new(d_dir), &stem) {
-            Ok(n) => println!("  dumped mmap:   {} region(s) + IDA loader -> {}", n, d_dir),
-            Err(e) => eprintln!("  dump-jit err:  {}", e),
-        }
+        let n = save_mmap_dumps(&res, Path::new(d_dir), &stem)?;
+        println!("  dumped mmap:   {} region(s) + IDA loader -> {}", n, d_dir);
     }
     if !res.watch_hits.is_empty() {
         println!("  watch hits:    {}", res.watch_hits.len());
         for (pc, addr, sz, val) in res.watch_hits.iter().take(12) {
-            println!("    pc=0x{:08x} write=0x{:08x} sz={} val=0x{:x}", pc, addr, sz, val);
+            println!(
+                "    pc=0x{:08x} write=0x{:08x} sz={} val=0x{:x}",
+                pc, addr, sz, val
+            );
         }
     }
     println!("  syscalls seen: {}", res.syscalls.len());
     if deep {
         println!("  VFS accesses:  {}", res.vfs_log.len());
         println!("  props queried: {}", res.props_queried.len());
-        println!("  dlopen/dlsym:  {}/{}", res.dlopen_log.len(), res.dlsym_log.len());
+        println!(
+            "  dlopen/dlsym:  {}/{}",
+            res.dlopen_log.len(),
+            res.dlsym_log.len()
+        );
         println!("  android logs:  {}", res.android_logs.len());
     }
     if !res.unhandled_imports.is_empty() {
         println!("  unhandled:     {:?}", res.unhandled_imports);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_objvm_runtime_scanner_resists_truncated_and_oversized_headers() {
+        // Magic 0x20220623 followed by truncated / huge counts must never panic or OOM
+        let mut blob = vec![0u8; 64];
+        blob[0..4].copy_from_slice(&0x2022_0623u32.to_le_bytes());
+        blob[20..24].copy_from_slice(&4000u32.to_le_bytes()); // n_kv = 4000, but only 40 bytes left
+        let hits = scan_and_parse_objvm_containers(&blob, 0x5000_0000);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn test_save_mmap_dumps_returns_zero_when_empty() {
+        let empty = EmuIntrospection {
+            onload_ret: None,
+            registered_natives: Vec::new(),
+            mmap_regions: Vec::new(),
+            mmap_dumps: Vec::new(),
+            objvm_containers: Vec::new(),
+            threads_spawned: Vec::new(),
+            thread_details: Vec::new(),
+            syscalls: Vec::new(),
+            vfs_log: Vec::new(),
+            jni_log: Vec::new(),
+            props_queried: Vec::new(),
+            dlopen_log: Vec::new(),
+            dlsym_log: Vec::new(),
+            android_logs: Vec::new(),
+            unhandled_imports: BTreeSet::new(),
+            init_errors: 0,
+            onload_err: None,
+            watch_hits: Vec::new(),
+            unpacked_elf: None,
+            unpacked_changed_bytes: 0,
+            init_decrypted_strings: BTreeMap::new(),
+            init_string_ptrs: BTreeMap::new(),
+        };
+        let n = save_mmap_dumps(&empty, Path::new("."), "unit").unwrap();
+        assert_eq!(n, 0);
     }
 }

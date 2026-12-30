@@ -131,7 +131,7 @@ pub fn scan_binobf(elf: &Elf64) -> BinobfScanResult {
     }
 }
 
-pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
+pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) -> Result<(), String> {
     let plt_map = find_plt_targets(elf);
     let res = scan_binobf(elf);
 
@@ -147,10 +147,19 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
     };
 
     let mut md = String::new();
-    md.push_str(&format!("# `{}` BINOBF 间接跳转与反篡改分析报告\n\n", elf_name));
+    md.push_str(&format!(
+        "# `{}` BINOBF 间接跳转与反篡改分析报告\n\n",
+        elf_name
+    ));
     md.push_str("## 一、BINOBF 与控制流特征总览\n\n");
-    md.push_str(&format!("- **文件大小**：`{}` B（ARM64 ELF64）\n", elf.data.len()));
-    md.push_str(&format!("- **`.eh_frame` 函数总数**：**{}**\n", elf.fdes.len()));
+    md.push_str(&format!(
+        "- **文件大小**：`{}` B（ARM64 ELF64）\n",
+        elf.data.len()
+    ));
+    md.push_str(&format!(
+        "- **`.eh_frame` 函数总数**：**{}**\n",
+        elf.fdes.len()
+    ));
     md.push_str(&format!("- **总 `BR Xn` 指令数**：**{}**\n", res.total_br));
     md.push_str(&format!(
         "- **`ADD/SUB + BR` 算术偏移间接跳转**：**{}**（**{:.2}%**）\n",
@@ -160,7 +169,10 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
         "- **`CSEL -> LDR -> ADD/SUB -> BR` 完整 BINOBF 分派链**：**{}**（**{:.2}%**）\n",
         res.full_chain_br, pct_chain
     ));
-    md.push_str(&format!("- **直调 `SVC #0` 总数**：**{}**\n", res.syscalls.len()));
+    md.push_str(&format!(
+        "- **直调 `SVC #0` 总数**：**{}**\n",
+        res.syscalls.len()
+    ));
     md.push_str(&format!(
         "- **命中 BINOBF 特征函数数**：**{}**\n\n",
         res.sites_by_func.values().filter(|v| v.1 > 0).count()
@@ -184,17 +196,16 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
     ranked.sort_by(|x, y| y.2.cmp(&x.2).then(y.3.cmp(&x.3)).then(y.1.cmp(&x.1)));
 
     md.push_str("## 二、BINOBF 算术间接跳转热点函数（Top 30）\n\n");
-    md.push_str("| # | 函数 VA | Size (B) | 保护标签 | 总 BR | ADD/SUB+BR | CSEL+LDR+Arith+BR | 符号名 |\n");
+    md.push_str(
+        "| # | 函数 VA | Size (B) | 保护标签 | 总 BR | ADD/SUB+BR | CSEL+LDR+Arith+BR | 符号名 |\n",
+    );
     md.push_str("|---:|---|---:|---|---:|---:|---:|---|\n");
     for (i, (va, t, a, c)) in ranked.iter().take(30).enumerate() {
-        let fde = elf
-            .find_func_by_va(*va)
-            .cloned()
-            .unwrap_or(FdeFunc {
-                start: *va,
-                end: *va,
-                size: 0,
-            });
+        let fde = elf.find_func_by_va(*va).cloned().unwrap_or(FdeFunc {
+            start: *va,
+            end: *va,
+            size: 0,
+        });
         let tag = profile_func(elf, &fde, &plt_map, &[]).tag;
         let nm = elf.addr_to_name.get(va).map(|s| s.as_str()).unwrap_or("");
         md.push_str(&format!(
@@ -212,7 +223,11 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
 
     // Exported tables if present (g_tprt_pfn_array / g_tprt_ori_array)
     for tbl_name in ["g_tprt_pfn_array", "g_tprt_ori_array"] {
-        if let Some(sym) = elf.symbols.iter().find(|s| s.name == tbl_name && s.value != 0) {
+        if let Some(sym) = elf
+            .symbols
+            .iter()
+            .find(|s| s.name == tbl_name && s.value != 0)
+        {
             let slots = (sym.size / 8) as usize;
             md.push_str(&format!(
                 "\n---\n\n## 导出函数/状态表 `{}`（`0x{:08x}`, {} B / {} 槽）\n\n",
@@ -233,7 +248,10 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
                 } else {
                     format!("`0x{:08x}`", tgt)
                 };
-                md.push_str(&format!("| {} | `0x{:08x}` | `0x{:016x}` | {} |\n", i, sva, tgt, note));
+                md.push_str(&format!(
+                    "| {} | `0x{:08x}` | `0x{:016x}` | {} |\n",
+                    i, sva, tgt, note
+                ));
             }
         }
     }
@@ -258,20 +276,44 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
             "\n### `X8=94 (exit_group)` 反篡改终止桩列表（共 {} 处，展示全部）\n\n",
             kill_stubs.len()
         ));
-        md.push_str("| # | `SVC #0` 指令 VA | 所属函数 VA | 函数 Size (B) |\n|---:|---|---|---:|\n");
+        md.push_str(
+            "| # | `SVC #0` 指令 VA | 所属函数 VA | 函数 Size (B) |\n|---:|---|---|---:|\n",
+        );
         for (i, s) in kill_stubs.iter().enumerate() {
             let sz = elf.find_func_by_va(s.func_va).map(|f| f.size).unwrap_or(0);
-            md.push_str(&format!("| {} | `0x{:08x}` | `0x{:08x}` | {} |\n", i + 1, s.insn_va, s.func_va, sz));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | `0x{:08x}` | {} |\n",
+                i + 1,
+                s.insn_va,
+                s.func_va,
+                sz
+            ));
         }
     }
 
     let non_kill: Vec<&SyscallHit> = res.syscalls.iter().filter(|s| s.nr != 94).collect();
     if !non_kill.is_empty() {
-        md.push_str(&format!("\n### 非 `exit_group` 的 `SVC #0` 指令（共 {} 处）\n\n", non_kill.len()));
-        md.push_str("| # | `SVC #0` 指令 VA | 所属函数 VA | Syscall 号 | 名称 |\n|---:|---|---|---:|---|\n");
+        md.push_str(&format!(
+            "\n### 非 `exit_group` 的 `SVC #0` 指令（共 {} 处）\n\n",
+            non_kill.len()
+        ));
+        md.push_str(
+            "| # | `SVC #0` 指令 VA | 所属函数 VA | Syscall 号 | 名称 |\n|---:|---|---|---:|---|\n",
+        );
         for (i, s) in non_kill.iter().enumerate() {
-            let nr_s = if s.nr == u32::MAX { "dyn".to_string() } else { s.nr.to_string() };
-            md.push_str(&format!("| {} | `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n", i + 1, s.insn_va, s.func_va, nr_s, s.sys_name));
+            let nr_s = if s.nr == u32::MAX {
+                "dyn".to_string()
+            } else {
+                s.nr.to_string()
+            };
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n",
+                i + 1,
+                s.insn_va,
+                s.func_va,
+                nr_s,
+                s.sys_name
+            ));
         }
     }
 
@@ -285,7 +327,7 @@ pub fn run_binobf_scan(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
         kill_stubs.len(),
         out_file.unwrap_or("stdout")
     );
-    crate::write_out(out_file, &md, &summary);
+    crate::cli::write_out_checked(out_file, &md, &summary)
 }
 
 use crate::arm64::{
@@ -329,16 +371,16 @@ pub struct IndirectSolveResult {
     pub resolved: BTreeMap<u64, Vec<u64>>,
     pub resolved_blr: BTreeMap<u64, u64>,
     pub switch_tables: Vec<SwitchTableInfo>,
-    pub patch_quads: Vec<(u64, u32, u64, u64)>,         // BINOBF CSEL;LDR;ADD/SUB;BR
-    pub patch_binobf_triples: Vec<(u64, u64)>,          // BINOBF uncond LDR;ADD/SUB;BR
-    pub patch_triples_jpt: Vec<(u64, u32, u64, u64)>,   // JPT CSEL;LDR;BR
-    pub patch_jpt_pairs: Vec<(u64, u64)>,               // JPT uncond LDR;BR
+    pub patch_quads: Vec<(u64, u32, u64, u64)>, // BINOBF CSEL;LDR;ADD/SUB;BR
+    pub patch_binobf_triples: Vec<(u64, u64)>,  // BINOBF uncond LDR;ADD/SUB;BR
+    pub patch_triples_jpt: Vec<(u64, u32, u64, u64)>, // JPT CSEL;LDR;BR
+    pub patch_jpt_pairs: Vec<(u64, u64)>,       // JPT uncond LDR;BR
     pub patch_csel_br_pairs: Vec<(u64, u32, u64, u64)>, // Themis/JPT 2-slot CSEL/Arith/LDR;BR -> B.<cond>;B
     pub patch_hoist_csel_br: Vec<(u64, u32, u32, u64, u64)>, // Themis Arith;SideInsn;BR -> SideInsn;B.<cond>;B
     pub patch_tramp_csel_br: Vec<(u64, u32, u64, u64)>, // Single-slot BR -> B tramp_va -> [B.<cond> t1; B t2]
-    pub patch_dual_arm_tramp: Vec<DualArmTramp>,        // Arith;SideInsns(clobber NZCV);BR -> B dual_arm_tramp
-    pub patch_single_br: Vec<(u64, u64)>,               // Themis/const single BR -> B
-    pub patch_blr_calls: Vec<(u64, u64)>,               // Themis MBA BLR -> BL
+    pub patch_dual_arm_tramp: Vec<DualArmTramp>, // Arith;SideInsns(clobber NZCV);BR -> B dual_arm_tramp
+    pub patch_single_br: Vec<(u64, u64)>,        // Themis/const single BR -> B
+    pub patch_blr_calls: Vec<(u64, u64)>,        // Themis MBA BLR -> BL
 }
 
 /// Evaluate AArch64 `UBFM` (`is_signed=false`) and `SBFM` (`is_signed=true`) bitfield operations
@@ -353,7 +395,11 @@ fn eval_ubfm_sbfm(sf: u32, is_signed: bool, immr: u32, imms: u32, src: u64) -> u
     if imms >= immr {
         // Extract bits [imms : immr] to [imms - immr : 0] (LSR / ASR / UBFX / SBFX / UXT* / SXT*)
         let len = imms - immr + 1;
-        let emask = if len >= 64 { u64::MAX } else { (1u64 << len) - 1 };
+        let emask = if len >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
         let mut res = (x >> immr) & emask;
         if is_signed && len < width && ((res >> (len - 1)) & 1) == 1 {
             let sign_fill = (!0u64) << len;
@@ -364,7 +410,11 @@ fn eval_ubfm_sbfm(sf: u32, is_signed: bool, immr: u32, imms: u32, src: u64) -> u
         // Insert bits [imms : 0] at [width - immr + imms : width - immr] (LSL / UBFIZ / SBFIZ)
         let sh = width - immr;
         let len = imms + 1;
-        let emask = if len >= 64 { u64::MAX } else { (1u64 << len) - 1 };
+        let emask = if len >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
         let low = x & emask;
         let mut res = low.wrapping_shl(sh);
         if is_signed && (sh + len) < width && ((low >> (len - 1)) & 1) == 1 {
@@ -491,6 +541,8 @@ struct BlockEntryConsts {
     adrp_pages: [Option<u64>; 32],
     data_bases: [Option<u64>; 32],
     stack_consts: BTreeMap<(usize, i64), u64>,
+    stack_data_bases: BTreeMap<(usize, i64), u64>,
+    stack_mem_vals: BTreeMap<(usize, i64), u64>,
 }
 
 impl BlockEntryConsts {
@@ -503,6 +555,8 @@ impl BlockEntryConsts {
             adrp_pages: [None; 32],
             data_bases: [None; 32],
             stack_consts: BTreeMap::new(),
+            stack_data_bases: BTreeMap::new(),
+            stack_mem_vals: BTreeMap::new(),
         }
     }
 
@@ -539,6 +593,20 @@ impl BlockEntryConsts {
         for k in keys {
             if incoming.stack_consts.get(&k) != self.stack_consts.get(&k) {
                 self.stack_consts.remove(&k);
+                changed = true;
+            }
+        }
+        let db_keys: Vec<(usize, i64)> = self.stack_data_bases.keys().copied().collect();
+        for k in db_keys {
+            if incoming.stack_data_bases.get(&k) != self.stack_data_bases.get(&k) {
+                self.stack_data_bases.remove(&k);
+                changed = true;
+            }
+        }
+        let mv_keys: Vec<(usize, i64)> = self.stack_mem_vals.keys().copied().collect();
+        for k in mv_keys {
+            if incoming.stack_mem_vals.get(&k) != self.stack_mem_vals.get(&k) {
+                self.stack_mem_vals.remove(&k);
                 changed = true;
             }
         }
@@ -593,13 +661,20 @@ fn is_safe_hoistable_insn(w: u32, rn: usize) -> bool {
         let r1 = ((w >> 5) & 0x1F) as usize;
         return r0 != rn && r1 != rn;
     }
-    if ((w & 0x1F20_0000) == 0x0B00_0000 || (w & 0x1F00_0000) == 0x0A00_0000) && ((w >> 29) & 1) == 0 {
+    if ((w & 0x1F20_0000) == 0x0B00_0000 || (w & 0x1F00_0000) == 0x0A00_0000)
+        && ((w >> 29) & 1) == 0
+    {
         return !touches_rn_3(w);
     }
     false
 }
 
-fn resolve_reg_addr_back(f_start: u64, insns: &[u32], upto: usize, target_reg: usize) -> Option<u64> {
+fn resolve_reg_addr_back(
+    f_start: u64,
+    insns: &[u32],
+    upto: usize,
+    target_reg: usize,
+) -> Option<u64> {
     let mut add_off = 0u64;
     for back in 1..=20usize {
         if upto < back {
@@ -610,7 +685,11 @@ fn resolve_reg_addr_back(f_start: u64, insns: &[u32], upto: usize, target_reg: u
         let w = insns[idx];
         if ((w & 0x1F) as usize) == target_reg {
             if let Some((_, is_page, val)) = decode_adr_adrp(pc, w) {
-                return Some(if is_page { val.wrapping_add(add_off) } else { val });
+                return Some(if is_page {
+                    val.wrapping_add(add_off)
+                } else {
+                    val
+                });
             }
             if (w & 0xFF80_0000) == 0x9100_0000 && (((w >> 5) & 0x1F) as usize) == target_reg {
                 let sh = ((w >> 22) & 1) * 12;
@@ -757,8 +836,7 @@ fn try_solve_compiler_switch(
 
     // Also check if extended ADD used signed extension even when load was unsigned LDRB/LDRH
     let mut ext_signed = is_signed;
-    for k in (ld_idx + 1)..br_idx {
-        let w = insns[k];
+    for &w in insns.iter().take(br_idx).skip(ld_idx + 1) {
         if (w & 0xFF20_0000) == 0x8B20_0000 && ((w & 0x1F) as usize) == br_rn {
             let opt = (w >> 13) & 7;
             if opt >= 4 {
@@ -767,11 +845,12 @@ fn try_solve_compiler_switch(
         }
     }
 
-    if tbl_off + ncases * (elsize as usize) > elf.data.len() {
+    if tbl_off.saturating_add(ncases.saturating_mul(elsize as usize)) > elf.data.len() {
         return None;
     }
 
-    let mut targets = Vec::with_capacity(ncases);
+    let mut targets =
+        Vec::with_capacity(ncases.min((elf.data.len() - tbl_off) / (elsize as usize).max(1)));
     let mut in_func_cnt = 0usize;
     for c in 0..ncases {
         let eo = tbl_off + c * (elsize as usize);
@@ -845,7 +924,7 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
             continue;
         };
         let n = fsz / 4;
-        let mut insns = Vec::with_capacity(n);
+        let mut insns = Vec::with_capacity(n.min((elf.data.len() - foff) / 4));
         let mut f_br = 0usize;
         let mut f_blr = 0usize;
         let mut internal_targets: BTreeSet<u64> = BTreeSet::new();
@@ -882,6 +961,7 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
         // Worklist / iterative SCCP across basic blocks, dynamically adding resolved intra-function `BR` targets!
         let mut in_map: BTreeMap<usize, BlockEntryConsts> = BTreeMap::new();
         in_map.insert(0, BlockEntryConsts::entry());
+        let mut primary_reached: BTreeSet<usize> = BTreeSet::new();
         let mut seeded_orphans = false;
         let mut final_emit = false;
 
@@ -907,7 +987,8 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                 let mut adrp_pages = entry_st.adrp_pages;
                 let mut data_bases = entry_st.data_bases;
                 let mut stack_consts = entry_st.stack_consts;
-                let mut mem_stack: BTreeMap<(usize, i64), u64> = BTreeMap::new();
+                let mut stack_data_bases = entry_st.stack_data_bases;
+                let mut mem_stack = entry_st.stack_mem_vals;
                 type CselSnap = (Option<u64>, Option<u64>, u32, u64);
                 let mut csel_vals: [Option<CselSnap>; 32] = [None; 32];
                 let mut mem_csel: [Option<CselSnap>; 32] = [None; 32];
@@ -950,7 +1031,11 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             data_bases[ard] = None;
                         } else {
                             adrp_pages[ard] = None;
-                            data_bases[ard] = if !is_text_range(elf, val) { Some(val) } else { None };
+                            data_bases[ard] = if !is_text_range(elf, val) {
+                                Some(val)
+                            } else {
+                                None
+                            };
                         }
                         csel_vals[ard] = None;
                         mem_csel[ard] = None;
@@ -960,8 +1045,16 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         last_ldr[ard] = None;
                         last_arith[ard] = None;
                     } else if (insn & 0x7FE0_FFE0) == 0x2A00_03E0 && rd < 31 {
-                        regs[rd] = if rm == 31 { Some(0) } else { regs[rm].map(|v| v & mask) };
-                        mem_vals[rd] = if rm == 31 { None } else { mem_vals[rm].map(|v| v & mask) };
+                        regs[rd] = if rm == 31 {
+                            Some(0)
+                        } else {
+                            regs[rm].map(|v| v & mask)
+                        };
+                        mem_vals[rd] = if rm == 31 {
+                            None
+                        } else {
+                            mem_vals[rm].map(|v| v & mask)
+                        };
                         data_bases[rd] = if rm < 31 { data_bases[rm] } else { None };
                         csel_vals[rd] = if rm < 31 { csel_vals[rm] } else { None };
                         mem_csel[rd] = if rm < 31 { mem_csel[rm] } else { None };
@@ -992,7 +1085,9 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                 regs[rd] = Some(val);
                                 mem_vals[rd] = None;
                                 adrp_pages[rd] = None;
-                                data_bases[rd] = if !is_text_range(elf, val) && elf.va_to_offset(val).is_some() {
+                                data_bases[rd] = if !is_text_range(elf, val)
+                                    && elf.va_to_offset(val).is_some()
+                                {
                                     Some(val)
                                 } else {
                                     None
@@ -1001,7 +1096,10 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                 let val = rv.wrapping_add(imm12) & mask;
                                 regs[rd] = Some(val);
                                 mem_vals[rd] = None;
-                                data_bases[rd] = if data_bases[rn].is_some() && !is_text_range(elf, val) && elf.va_to_offset(val).is_some() {
+                                data_bases[rd] = if data_bases[rn].is_some()
+                                    && !is_text_range(elf, val)
+                                    && elf.va_to_offset(val).is_some()
+                                {
                                     Some(val)
                                 } else {
                                     None
@@ -1051,11 +1149,15 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         mem_bool_pair[lrd] = None;
                         last_ldr[lrd] = None;
                         last_arith[lrd] = None;
-                    } else if ((insn & 0x7F80_0000) == 0x1200_0000 || (insn & 0x7F80_0000) == 0x5200_0000) && rd < 31 {
+                    } else if ((insn & 0x7F80_0000) == 0x1200_0000
+                        || (insn & 0x7F80_0000) == 0x5200_0000)
+                        && rd < 31
+                    {
                         let n_bit = (insn >> 22) & 1;
                         let immr = (insn >> 16) & 0x3F;
                         let imms = (insn >> 10) & 0x3F;
-                        let bmask = crate::arm64::decode_bitmask_imm(sf, n_bit, immr, imms).unwrap_or(0);
+                        let bmask =
+                            crate::arm64::decode_bitmask_imm(sf, n_bit, immr, imms).unwrap_or(0);
                         regs[rd] = None;
                         mem_vals[rd] = None;
                         data_bases[rd] = None;
@@ -1077,7 +1179,11 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             regs[rd] = match (vn, vm, va_r) {
                                 (Some(a), Some(b), Some(c)) => {
                                     let prod = a.wrapping_mul(b);
-                                    let r = if is_msub { c.wrapping_sub(prod) } else { c.wrapping_add(prod) };
+                                    let r = if is_msub {
+                                        c.wrapping_sub(prod)
+                                    } else {
+                                        c.wrapping_add(prod)
+                                    };
                                     Some(r & mask)
                                 }
                                 _ => None,
@@ -1093,11 +1199,18 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             last_ldr[rd] = None;
                             last_arith[rd] = None;
                         }
-                    } else if ((insn & 0x1F20_0000) == 0x0B00_0000 || (insn & 0x1F20_0000) == 0x0B20_0000) && ((insn >> 29) & 1) == 0 {
+                    } else if ((insn & 0x1F20_0000) == 0x0B00_0000
+                        || (insn & 0x1F20_0000) == 0x0B20_0000)
+                        && ((insn >> 29) & 1) == 0
+                    {
                         let is_ext = (insn & 0x1F20_0000) == 0x0B20_0000;
                         let is_sub = ((insn >> 30) & 1) == 1;
                         let sh_type = (insn >> 22) & 3;
-                        let sh_amt = if is_ext { (insn >> 10) & 7 } else { (insn >> 10) & 0x3F };
+                        let sh_amt = if is_ext {
+                            (insn >> 10) & 7
+                        } else {
+                            (insn >> 10) & 0x3F
+                        };
                         let ext_opt = (insn >> 13) & 7;
                         let shift_op = |x: u64| -> u64 {
                             if is_ext {
@@ -1124,31 +1237,70 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         if rd < 31 {
                             let apply_op = |a: u64, b_raw: u64| -> u64 {
                                 let b = shift_op(b_raw);
-                                let r = if is_sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                                let r = if is_sub {
+                                    a.wrapping_sub(b)
+                                } else {
+                                    a.wrapping_add(b)
+                                };
                                 r & mask
                             };
-                            let lhs_csel = if rn == 31 { None } else { mem_csel[rn].or(csel_vals[rn]) };
-                            let rhs_csel = if rm == 31 { None } else { csel_vals[rm].or(mem_csel[rm]) };
-                            let lhs_const = if rn == 31 { Some(0) } else { regs[rn].or(mem_vals[rn]) };
-                            let rhs_const = if rm == 31 { Some(0) } else { regs[rm].or(mem_vals[rm]) };
-                            let mut next_mem_csel: Option<CselSnap> = match (lhs_csel, rhs_csel, lhs_const, rhs_const) {
-                                (Some((a1, a2, c1, ep1)), Some((b1, b2, c2, ep2)), _, _) if (c1 == c2 || c1 == (c2 ^ 1)) && ep1 == ep2 => {
-                                    let (rb1, rb2) = if c1 == c2 { (b1, b2) } else { (b2, b1) };
-                                    let r1 = match (a1, rb1) { (Some(x), Some(y)) => Some(apply_op(x, y)), _ => None };
-                                    let r2 = match (a2, rb2) { (Some(x), Some(y)) => Some(apply_op(x, y)), _ => None };
-                                    Some((r1, r2, c1, ep1))
-                                }
-                                (Some((a1, a2, c1, ep1)), None, _, Some(y)) => {
-                                    Some((a1.map(|x| apply_op(x, y)), a2.map(|x| apply_op(x, y)), c1, ep1))
-                                }
-                                (None, Some((b1, b2, c2, ep2)), Some(x), _) => {
-                                    Some((b1.map(|y| apply_op(x, y)), b2.map(|y| apply_op(x, y)), c2, ep2))
-                                }
-                                _ => None,
+                            let lhs_csel = if rn == 31 {
+                                None
+                            } else {
+                                mem_csel[rn].or(csel_vals[rn])
                             };
+                            let rhs_csel = if rm == 31 {
+                                None
+                            } else {
+                                csel_vals[rm].or(mem_csel[rm])
+                            };
+                            let lhs_const = if rn == 31 {
+                                Some(0)
+                            } else {
+                                regs[rn].or(mem_vals[rn])
+                            };
+                            let rhs_const = if rm == 31 {
+                                Some(0)
+                            } else {
+                                regs[rm].or(mem_vals[rm])
+                            };
+                            let mut next_mem_csel: Option<CselSnap> =
+                                match (lhs_csel, rhs_csel, lhs_const, rhs_const) {
+                                    (Some((a1, a2, c1, ep1)), Some((b1, b2, c2, ep2)), _, _)
+                                        if (c1 == c2 || c1 == (c2 ^ 1)) && ep1 == ep2 =>
+                                    {
+                                        let (rb1, rb2) = if c1 == c2 { (b1, b2) } else { (b2, b1) };
+                                        let r1 = match (a1, rb1) {
+                                            (Some(x), Some(y)) => Some(apply_op(x, y)),
+                                            _ => None,
+                                        };
+                                        let r2 = match (a2, rb2) {
+                                            (Some(x), Some(y)) => Some(apply_op(x, y)),
+                                            _ => None,
+                                        };
+                                        Some((r1, r2, c1, ep1))
+                                    }
+                                    (Some((a1, a2, c1, ep1)), None, _, Some(y)) => Some((
+                                        a1.map(|x| apply_op(x, y)),
+                                        a2.map(|x| apply_op(x, y)),
+                                        c1,
+                                        ep1,
+                                    )),
+                                    (None, Some((b1, b2, c2, ep2)), Some(x), _) => Some((
+                                        b1.map(|y| apply_op(x, y)),
+                                        b2.map(|y| apply_op(x, y)),
+                                        c2,
+                                        ep2,
+                                    )),
+                                    _ => None,
+                                };
                             if next_mem_csel.is_none() && rn < 31 {
-                                if let (Some((s0, s1)), Some((Some(k1), Some(k2), c2, ep2))) = (mem_bool_pair[rn], rhs_csel) {
-                                    let valid_in_fn = |va: u64| -> bool { (va & 3) == 0 && va >= f.start && va < f.end };
+                                if let (Some((s0, s1)), Some((Some(k1), Some(k2), c2, ep2))) =
+                                    (mem_bool_pair[rn], rhs_csel)
+                                {
+                                    let valid_in_fn = |va: u64| -> bool {
+                                        (va & 3) == 0 && va >= f.start && va < f.end
+                                    };
                                     let a_t1 = apply_op(s0, k1);
                                     let a_t2 = apply_op(s1, k2);
                                     let b_t1 = apply_op(s1, k1);
@@ -1180,7 +1332,13 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                 let r = apply_op(a, b_raw);
                                 regs[rd] = Some(r);
                                 mem_vals[rd] = None;
-                                data_bases[rd] = if !is_ext && !is_sub && sh_amt == 0 && data_bases[rn].is_some() && !is_text_range(elf, r) && elf.va_to_offset(r).is_some() {
+                                data_bases[rd] = if !is_ext
+                                    && !is_sub
+                                    && sh_amt == 0
+                                    && data_bases[rn].is_some()
+                                    && !is_text_range(elf, r)
+                                    && elf.va_to_offset(r).is_some()
+                                {
                                     Some(r)
                                 } else {
                                     None
@@ -1237,8 +1395,16 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             let v2 = if rm == 31 { Some(0) } else { regs[rm] };
                             regs[rd] = eval_pair(v1, v2);
                             mem_vals[rd] = if regs[rd].is_none() {
-                                let mv1 = if rn == 31 { Some(0) } else { regs[rn].or(mem_vals[rn]) };
-                                let mv2 = if rm == 31 { Some(0) } else { regs[rm].or(mem_vals[rm]) };
+                                let mv1 = if rn == 31 {
+                                    Some(0)
+                                } else {
+                                    regs[rn].or(mem_vals[rn])
+                                };
+                                let mv2 = if rm == 31 {
+                                    Some(0)
+                                } else {
+                                    regs[rm].or(mem_vals[rm])
+                                };
                                 eval_pair(mv1, mv2)
                             } else {
                                 None
@@ -1253,15 +1419,25 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             last_ldr[rd] = None;
                             last_arith[rd] = None;
                         }
-                    } else if (insn & 0x7F80_0000) == 0x5300_0000 || (insn & 0x7F80_0000) == 0x1300_0000 {
+                    } else if (insn & 0x7F80_0000) == 0x5300_0000
+                        || (insn & 0x7F80_0000) == 0x1300_0000
+                    {
                         if rd < 31 {
                             let is_sig = (insn & 0x7F80_0000) == 0x1300_0000;
                             let immr = (insn >> 16) & 0x3F;
                             let imms = (insn >> 10) & 0x3F;
                             let src_reg = if rn == 31 { Some(0) } else { regs[rn] };
-                            let src_mem = if rn == 31 { Some(0) } else { regs[rn].or(mem_vals[rn]) };
+                            let src_mem = if rn == 31 {
+                                Some(0)
+                            } else {
+                                regs[rn].or(mem_vals[rn])
+                            };
                             let src_csel = if rn == 31 { None } else { csel_vals[rn] };
-                            let src_mcsel = if rn == 31 { None } else { mem_csel[rn].or(csel_vals[rn]) };
+                            let src_mcsel = if rn == 31 {
+                                None
+                            } else {
+                                mem_csel[rn].or(csel_vals[rn])
+                            };
                             regs[rd] = src_reg.map(|v| eval_ubfm_sbfm(sf, is_sig, immr, imms, v));
                             mem_vals[rd] = if regs[rd].is_none() {
                                 src_mem.map(|v| eval_ubfm_sbfm(sf, is_sig, immr, imms, v))
@@ -1288,7 +1464,8 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                 Some((_, _, _, ep)) if ep == nzcv_epoch => Some((i, nzcv_epoch)),
                                 _ => None,
                             };
-                            bool_01[rd] = !is_sig && ((imms == immr) || (immr == 0 && rn < 31 && bool_01[rn]));
+                            bool_01[rd] = !is_sig
+                                && ((imms == immr) || (immr == 0 && rn < 31 && bool_01[rn]));
                             mem_bool_pair[rd] = None;
                             data_bases[rd] = None;
                             adrp_pages[rd] = None;
@@ -1313,8 +1490,16 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             let v2 = xform(raw2);
                             csel_vals[rd] = Some((v1.map(|x| x & mask), v2, cond, nzcv_epoch));
 
-                            let mv1 = if rn == 31 { Some(0) } else { regs[rn].or(mem_vals[rn]) };
-                            let mraw2 = if rm == 31 { Some(0) } else { regs[rm].or(mem_vals[rm]) };
+                            let mv1 = if rn == 31 {
+                                Some(0)
+                            } else {
+                                regs[rn].or(mem_vals[rn])
+                            };
+                            let mraw2 = if rm == 31 {
+                                Some(0)
+                            } else {
+                                regs[rm].or(mem_vals[rm])
+                            };
                             let mv2 = xform(mraw2);
                             mem_csel[rd] = Some((mv1.map(|x| x & mask), mv2, cond, nzcv_epoch));
                             def_info[rd] = Some((i, nzcv_epoch));
@@ -1323,61 +1508,205 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             mem_vals[rd] = None;
                             data_bases[rd] = None;
                             adrp_pages[rd] = None;
-                            bool_01[rd] = v1.map(|x| (x & mask) <= 1).unwrap_or(false) && v2.map(|x| x <= 1).unwrap_or(false);
+                            bool_01[rd] = v1.map(|x| (x & mask) <= 1).unwrap_or(false)
+                                && v2.map(|x| x <= 1).unwrap_or(false);
                             mem_bool_pair[rd] = None;
                             last_ldr[rd] = None;
                             last_arith[rd] = None;
                         }
-                    } else if (insn & 0xFFC0_0000) == 0xF900_0000 || (insn & 0xFFE0_0C00) == 0xF800_0000 {
+                    } else if (insn & 0xFFC0_0000) == 0xF900_0000
+                        || (insn & 0xFFE0_0C00) == 0xF800_0000
+                        || (insn & 0xFFC0_0000) == 0xB900_0000
+                        || (insn & 0xFFE0_0C00) == 0xB800_0000
+                    {
+                        // 64-bit / 32-bit STR / STUR into fixed SP (31) or FP (29) frame slot
                         if rn == 31 || rn == 29 {
-                            let soff = if (insn & 0xFFC0_0000) == 0xF900_0000 {
-                                ((((insn >> 10) & 0xFFF) as u64) * 8) as i64
+                            let is_64_st = ((insn >> 30) & 1) == 1;
+                            let st_mask = if is_64_st { u64::MAX } else { 0xFFFF_FFFF };
+                            let scale = if is_64_st { 8u64 } else { 4u64 };
+                            let is_uimm = (insn & 0xBF00_0000) == 0xB900_0000;
+                            let soff = if is_uimm {
+                                ((((insn >> 10) & 0xFFF) as u64) * scale) as i64
                             } else {
                                 sign_extend(((insn >> 12) & 0x1FF) as u64, 9)
                             };
-                            if let Some(v) = if rd == 31 { Some(0) } else { regs[rd] } {
+                            if let Some(v) = if rd == 31 {
+                                Some(0)
+                            } else {
+                                regs[rd].map(|x| x & st_mask)
+                            } {
                                 stack_consts.insert((rn, soff), v);
                             } else {
                                 stack_consts.remove(&(rn, soff));
                             }
-                            if let Some(mv) = if rd == 31 { Some(0) } else { regs[rd].or(mem_vals[rd]) } {
+                            if is_64_st {
+                                if let Some(db) = if rd < 31 { data_bases[rd] } else { None } {
+                                    stack_data_bases.insert((rn, soff), db);
+                                } else {
+                                    stack_data_bases.remove(&(rn, soff));
+                                }
+                            } else {
+                                stack_data_bases.remove(&(rn, soff));
+                            }
+                            if let Some(mv) = if rd == 31 {
+                                Some(0)
+                            } else {
+                                regs[rd].or(mem_vals[rd]).map(|x| x & st_mask)
+                            } {
                                 mem_stack.insert((rn, soff), mv);
                             } else {
                                 mem_stack.remove(&(rn, soff));
                             }
                         }
+                    } else if (insn & 0x7FC0_0000) == 0x2900_0000 && (rn == 31 || rn == 29) {
+                        // Signed-offset STP Xt1, Xt2, [SP/FP, #imm7] (non-writeback)
+                        let is_64_stp = ((insn >> 31) & 1) == 1;
+                        let step = if is_64_stp { 8i64 } else { 4i64 };
+                        let st_mask = if is_64_stp { u64::MAX } else { 0xFFFF_FFFF };
+                        let imm7 = sign_extend(((insn >> 15) & 0x7F) as u64, 7) * step;
+                        let rt2 = ((insn >> 10) & 0x1F) as usize;
+                        for (reg_t, slot_off) in [(rd, imm7), (rt2, imm7 + step)] {
+                            if let Some(v) = if reg_t == 31 {
+                                Some(0)
+                            } else {
+                                regs[reg_t].map(|x| x & st_mask)
+                            } {
+                                stack_consts.insert((rn, slot_off), v);
+                            } else {
+                                stack_consts.remove(&(rn, slot_off));
+                            }
+                            if is_64_stp {
+                                if let Some(db) = if reg_t < 31 { data_bases[reg_t] } else { None }
+                                {
+                                    stack_data_bases.insert((rn, slot_off), db);
+                                } else {
+                                    stack_data_bases.remove(&(rn, slot_off));
+                                }
+                            } else {
+                                stack_data_bases.remove(&(rn, slot_off));
+                            }
+                            if let Some(mv) = if reg_t == 31 {
+                                Some(0)
+                            } else {
+                                regs[reg_t].or(mem_vals[reg_t]).map(|x| x & st_mask)
+                            } {
+                                mem_stack.insert((rn, slot_off), mv);
+                            } else {
+                                mem_stack.remove(&(rn, slot_off));
+                            }
+                        }
+                    } else if (insn & 0x7FC0_0000) == 0x2940_0000 && (rn == 31 || rn == 29) {
+                        // Signed-offset LDP Xt1, Xt2, [SP/FP, #imm7] (non-writeback)
+                        let is_64_ldp = ((insn >> 31) & 1) == 1;
+                        let step = if is_64_ldp { 8i64 } else { 4i64 };
+                        let imm7 = sign_extend(((insn >> 15) & 0x7F) as u64, 7) * step;
+                        let rt2 = ((insn >> 10) & 0x1F) as usize;
+                        for (reg_t, slot_off) in [(rd, imm7), (rt2, imm7 + step)] {
+                            if reg_t < 31 && reg_t != 29 {
+                                regs[reg_t] = stack_consts.get(&(rn, slot_off)).copied();
+                                data_bases[reg_t] = if is_64_ldp {
+                                    stack_data_bases.get(&(rn, slot_off)).copied()
+                                } else {
+                                    None
+                                };
+                                mem_vals[reg_t] = if regs[reg_t].is_none() {
+                                    mem_stack.get(&(rn, slot_off)).copied()
+                                } else {
+                                    None
+                                };
+                                adrp_pages[reg_t] = None;
+                                csel_vals[reg_t] = None;
+                                mem_csel[reg_t] = None;
+                                def_info[reg_t] = None;
+                                bool_01[reg_t] = regs[reg_t].map(|v| v <= 1).unwrap_or(false);
+                                mem_bool_pair[reg_t] = None;
+                                last_ldr[reg_t] = None;
+                                last_arith[reg_t] = None;
+                            }
+                        }
+                    } else if ((insn & 0xFFC0_0000) == 0xB940_0000
+                        || (insn & 0xFFC0_0000) == 0xB980_0000
+                        || (insn & 0xFFE0_0C00) == 0xB840_0000
+                        || (insn & 0xFFE0_0C00) == 0xB880_0000)
+                        && (rn == 31 || rn == 29)
+                    {
+                        // 32-bit LDR Wd / LDRSW Xd from SP/FP stack slot
+                        if rd < 31 {
+                            let is_signed = ((insn >> 23) & 1) == 1;
+                            let is_uimm = (insn & 0xFF00_0000) == 0xB900_0000;
+                            let soff = if is_uimm {
+                                ((((insn >> 10) & 0xFFF) as u64) * 4) as i64
+                            } else {
+                                sign_extend(((insn >> 12) & 0x1FF) as u64, 9)
+                            };
+                            let ext_fn = |v: u64| -> u64 {
+                                if is_signed {
+                                    ((v as u32) as i32 as i64) as u64
+                                } else {
+                                    v & 0xFFFF_FFFF
+                                }
+                            };
+                            regs[rd] = stack_consts.get(&(rn, soff)).copied().map(ext_fn);
+                            mem_vals[rd] = if regs[rd].is_none() {
+                                mem_stack.get(&(rn, soff)).copied().map(ext_fn)
+                            } else {
+                                None
+                            };
+                            data_bases[rd] = None;
+                            adrp_pages[rd] = None;
+                            csel_vals[rd] = None;
+                            mem_csel[rd] = None;
+                            def_info[rd] = None;
+                            bool_01[rd] = regs[rd].map(|v| v <= 1).unwrap_or(false);
+                            mem_bool_pair[rd] = None;
+                            last_ldr[rd] = None;
+                            last_arith[rd] = None;
+                        }
                     } else if (insn & 0xFFE0_0C00) == 0xF860_0800 {
                         if rd < 31 {
                             let opt = (insn >> 13) & 7;
                             let s_bit = (insn >> 12) & 1;
-                            let sh = if s_bit == 1 && (opt == 2 || opt == 3 || opt == 6) { 3u32 } else { 0u32 };
+                            let sh = if s_bit == 1 && (opt == 2 || opt == 3 || opt == 6) {
+                                3u32
+                            } else {
+                                0u32
+                            };
                             if let Some(bva) = data_bases[rn].or(regs[rn]) {
                                 let idx_v = if rm == 31 { Some(0) } else { regs[rm] };
                                 let idx_csel = if rm == 31 { None } else { csel_vals[rm] };
                                 last_ldr[rd] = Some((bva, Some(rm), 0, sh, idx_csel, idx_v));
                                 let read_tbl_slot = |iv: u64| -> Option<u64> {
                                     let slot = bva.wrapping_add(iv << sh);
-                                    if elf.va_to_offset(slot).is_some() || elf.rela_relative.contains_key(&slot) {
+                                    if elf.va_to_offset(slot).is_some()
+                                        || elf.rela_relative.contains_key(&slot)
+                                    {
                                         Some(elf.read_ptr_resolved(slot))
                                     } else {
                                         None
                                     }
                                 };
                                 mem_vals[rd] = idx_v.and_then(read_tbl_slot);
-                                mem_csel[rd] = idx_csel.and_then(|(v1_opt, v2_opt, c4, pc_flag)| {
-                                    let m1 = v1_opt.and_then(read_tbl_slot);
-                                    let m2 = v2_opt.and_then(read_tbl_slot);
-                                    if m1.is_some() || m2.is_some() {
-                                        Some((m1, m2, c4, pc_flag))
-                                    } else {
-                                        None
-                                    }
-                                });
+                                mem_csel[rd] =
+                                    idx_csel.and_then(|(v1_opt, v2_opt, c4, pc_flag)| {
+                                        let m1 = v1_opt.and_then(read_tbl_slot);
+                                        let m2 = v2_opt.and_then(read_tbl_slot);
+                                        if m1.is_some() || m2.is_some() {
+                                            Some((m1, m2, c4, pc_flag))
+                                        } else {
+                                            None
+                                        }
+                                    });
                                 def_info[rd] = match mem_csel[rd] {
-                                    Some((_, _, _, ep)) if ep == nzcv_epoch => Some((i, nzcv_epoch)),
+                                    Some((_, _, _, ep)) if ep == nzcv_epoch => {
+                                        Some((i, nzcv_epoch))
+                                    }
                                     _ => None,
                                 };
-                                mem_bool_pair[rd] = if mem_vals[rd].is_none() && mem_csel[rd].is_none() && rm < 31 && bool_01[rm] {
+                                mem_bool_pair[rd] = if mem_vals[rd].is_none()
+                                    && mem_csel[rd].is_none()
+                                    && rm < 31
+                                    && bool_01[rm]
+                                {
                                     match (read_tbl_slot(0), read_tbl_slot(1)) {
                                         (Some(s0), Some(s1)) => Some((s0, s1)),
                                         _ => None,
@@ -1399,7 +1728,9 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             bool_01[rd] = false;
                             last_arith[rd] = None;
                         }
-                    } else if (insn & 0xFFC0_0000) == 0xF940_0000 || (insn & 0xFFE0_0C00) == 0xF840_0000 {
+                    } else if (insn & 0xFFC0_0000) == 0xF940_0000
+                        || (insn & 0xFFE0_0C00) == 0xF840_0000
+                    {
                         if rd < 31 {
                             let is_uimm = (insn & 0xFFC0_0000) == 0xF940_0000;
                             let soff = if is_uimm {
@@ -1409,18 +1740,28 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             };
                             if rn == 31 || rn == 29 {
                                 regs[rd] = stack_consts.get(&(rn, soff)).copied();
+                                data_bases[rd] = stack_data_bases.get(&(rn, soff)).copied();
                                 mem_vals[rd] = if regs[rd].is_none() {
                                     mem_stack.get(&(rn, soff)).copied()
                                 } else {
                                     None
                                 };
+                                adrp_pages[rd] = None;
+                                csel_vals[rd] = None;
+                                mem_csel[rd] = None;
+                                def_info[rd] = None;
+                                bool_01[rd] = regs[rd].map(|v| v <= 1).unwrap_or(false);
+                                mem_bool_pair[rd] = None;
                                 last_ldr[rd] = None;
+                                last_arith[rd] = None;
                             } else if is_uimm {
                                 let imm = soff as u64;
                                 if let Some(bva) = data_bases[rn].or(regs[rn]) {
                                     last_ldr[rd] = Some((bva, None, imm, 0, None, None));
                                     let slot = bva.wrapping_add(imm);
-                                    mem_vals[rd] = if elf.va_to_offset(slot).is_some() || elf.rela_relative.contains_key(&slot) {
+                                    mem_vals[rd] = if elf.va_to_offset(slot).is_some()
+                                        || elf.rela_relative.contains_key(&slot)
+                                    {
                                         Some(elf.read_ptr_resolved(slot))
                                     } else {
                                         None
@@ -1445,17 +1786,26 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             last_arith[rd] = None;
                         }
                     } else if is_br(insn) {
-                        let try_dual_arm = |def_slot: Option<(usize, u64)>, c_ep: u64, cond_c: u32, t1: u64, t2: u64| -> Option<DualArmTramp> {
+                        let try_dual_arm = |def_slot: Option<(usize, u64)>,
+                                            c_ep: u64,
+                                            cond_c: u32,
+                                            t1: u64,
+                                            t2: u64|
+                         -> Option<DualArmTramp> {
                             let (d_idx, d_ep) = def_slot?;
-                            if d_ep != c_ep || !(8..=17).contains(&rn) || i <= d_idx || (i - d_idx) > 6 {
+                            if d_ep != c_ep
+                                || !(8..=17).contains(&rn)
+                                || i <= d_idx
+                                || (i - d_idx) > 6
+                            {
                                 return None;
                             }
-                            for k in (d_idx + 1)..=i {
+                            for (k, &kw) in insns.iter().enumerate().take(i + 1).skip(d_idx + 1) {
                                 let kpc = f.start + (k as u64) * 4;
                                 if internal_targets.contains(&kpc) {
                                     return None;
                                 }
-                                if k < i && !is_relocatable_side_insn(insns[k], rn) {
+                                if k < i && !is_relocatable_side_insn(kw, rn) {
                                     return None;
                                 }
                             }
@@ -1472,8 +1822,10 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         let mut matched = false;
                         // Case 1: BINOBF (LDR -> ADD/SUB key -> BR)
                         if let Some((is_add, src_r, k_r)) = last_arith[rn] {
-                            if let (Some((bva, idx_opt, ioff, sh, snap_csel, snap_val)), Some(key_val)) =
-                                (last_ldr[src_r], regs[k_r])
+                            if let (
+                                Some((bva, idx_opt, ioff, sh, snap_csel, snap_val)),
+                                Some(key_val),
+                            ) = (last_ldr[src_r], regs[k_r])
                             {
                                 let mut offs = Vec::new();
                                 let mut from_csel = false;
@@ -1485,18 +1837,31 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                     from_csel = true;
                                     cond_c = c4;
                                     csel_ep = ep;
-                                    if let Some(a) = v1 { offs.push(a); }
-                                    if let Some(b) = v2 { offs.push(b); }
+                                    if let Some(a) = v1 {
+                                        offs.push(a);
+                                    }
+                                    if let Some(b) = v2 {
+                                        offs.push(b);
+                                    }
                                 } else if let Some(iv) = snap_val {
                                     offs.push(iv);
                                 }
                                 let mut tgts: Vec<u64> = Vec::new();
                                 for ov in offs {
                                     let slot = bva.wrapping_add(ov << sh);
-                                    if elf.va_to_offset(slot).is_some() || elf.rela_relative.contains_key(&slot) {
+                                    if elf.va_to_offset(slot).is_some()
+                                        || elf.rela_relative.contains_key(&slot)
+                                    {
                                         let raw_e = elf.read_ptr_resolved(slot);
-                                        let cand = if is_add { raw_e.wrapping_add(key_val) } else { raw_e.wrapping_sub(key_val) };
-                                        if (cand & 3) == 0 && is_text_range(elf, cand) && !tgts.contains(&cand) {
+                                        let cand = if is_add {
+                                            raw_e.wrapping_add(key_val)
+                                        } else {
+                                            raw_e.wrapping_sub(key_val)
+                                        };
+                                        if (cand & 3) == 0
+                                            && is_text_range(elf, cand)
+                                            && !tgts.contains(&cand)
+                                        {
                                             tgts.push(cand);
                                         }
                                     }
@@ -1515,17 +1880,30 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                                     && !internal_targets.contains(&(pc - 4))
                                                     && !internal_targets.contains(&pc)
                                                 {
-                                                    patch_quads.push((pc - 12, cond_c, tgts[0], tgts[1]));
+                                                    patch_quads.push((
+                                                        pc - 12,
+                                                        cond_c,
+                                                        tgts[0],
+                                                        tgts[1],
+                                                    ));
                                                 } else {
-                                                    patch_tramp_csel_br.push((pc, cond_c, tgts[0], tgts[1]));
+                                                    patch_tramp_csel_br
+                                                        .push((pc, cond_c, tgts[0], tgts[1]));
                                                 }
-                                            } else if let Some(dat) = try_dual_arm(def_info[rn], csel_ep, cond_c, tgts[0], tgts[1]) {
+                                            } else if let Some(dat) = try_dual_arm(
+                                                def_info[rn],
+                                                csel_ep,
+                                                cond_c,
+                                                tgts[0],
+                                                tgts[1],
+                                            ) {
                                                 patch_dual_arm_tramp.push(dat);
                                             }
                                         } else if tgts.len() == 1 {
                                             if !from_csel
                                                 && i >= 2
-                                                && ((insns[i - 2] & 0xFFE0_0C00) == 0xF860_0800 || (insns[i - 2] & 0xFFC0_0000) == 0xF940_0000)
+                                                && ((insns[i - 2] & 0xFFE0_0C00) == 0xF860_0800
+                                                    || (insns[i - 2] & 0xFFC0_0000) == 0xF940_0000)
                                                 && (insns[i - 1] & 0x1F20_0000) == 0x0B00_0000
                                                 && !internal_targets.contains(&(pc - 4))
                                                 && !internal_targets.contains(&pc)
@@ -1543,7 +1921,9 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         }
                         // Case 2: Direct `.data` JPT (`LDR -> BR`)
                         if !matched {
-                            if let Some((bva, idx_opt, ioff, sh, snap_csel, snap_val)) = last_ldr[rn] {
+                            if let Some((bva, idx_opt, ioff, sh, snap_csel, snap_val)) =
+                                last_ldr[rn]
+                            {
                                 if !is_text_range(elf, bva) {
                                     let mut offs = Vec::new();
                                     let mut from_csel = false;
@@ -1555,17 +1935,26 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                         from_csel = true;
                                         cond_c = c4;
                                         csel_ep = ep;
-                                        if let Some(a) = v1 { offs.push(a); }
-                                        if let Some(b) = v2 { offs.push(b); }
+                                        if let Some(a) = v1 {
+                                            offs.push(a);
+                                        }
+                                        if let Some(b) = v2 {
+                                            offs.push(b);
+                                        }
                                     } else if let Some(iv) = snap_val {
                                         offs.push(iv);
                                     }
                                     let mut tgts: Vec<u64> = Vec::new();
                                     for ov in offs {
                                         let slot = bva.wrapping_add(ov << sh);
-                                        if elf.va_to_offset(slot).is_some() || elf.rela_relative.contains_key(&slot) {
+                                        if elf.va_to_offset(slot).is_some()
+                                            || elf.rela_relative.contains_key(&slot)
+                                        {
                                             let cand = elf.read_ptr_resolved(slot);
-                                            if (cand & 3) == 0 && is_text_range(elf, cand) && !tgts.contains(&cand) {
+                                            if (cand & 3) == 0
+                                                && is_text_range(elf, cand)
+                                                && !tgts.contains(&cand)
+                                            {
                                                 tgts.push(cand);
                                             }
                                         }
@@ -1577,29 +1966,51 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                             if from_csel && tgts.len() == 2 {
                                                 if live_flags {
                                                     if i >= 2
-                                                        && (insns[i - 2] & 0x7FE0_0800) == 0x1A80_0000
-                                                        && (insns[i - 1] & 0xFFE0_0C00) == 0xF860_0800
+                                                        && (insns[i - 2] & 0x7FE0_0800)
+                                                            == 0x1A80_0000
+                                                        && (insns[i - 1] & 0xFFE0_0C00)
+                                                            == 0xF860_0800
                                                         && !internal_targets.contains(&(pc - 4))
                                                         && !internal_targets.contains(&pc)
                                                     {
-                                                        patch_triples_jpt.push((pc - 8, cond_c, tgts[0], tgts[1]));
+                                                        patch_triples_jpt.push((
+                                                            pc - 8,
+                                                            cond_c,
+                                                            tgts[0],
+                                                            tgts[1],
+                                                        ));
                                                     } else if i >= 1
                                                         && (8..=17).contains(&rn)
-                                                        && (insns[i - 1] & 0xFFE0_0C00) == 0xF860_0800
+                                                        && (insns[i - 1] & 0xFFE0_0C00)
+                                                            == 0xF860_0800
                                                         && ((insns[i - 1] & 0x1F) as usize) == rn
                                                         && !internal_targets.contains(&pc)
                                                     {
-                                                        patch_csel_br_pairs.push((pc - 4, cond_c, tgts[0], tgts[1]));
+                                                        patch_csel_br_pairs.push((
+                                                            pc - 4,
+                                                            cond_c,
+                                                            tgts[0],
+                                                            tgts[1],
+                                                        ));
                                                     } else {
-                                                        patch_tramp_csel_br.push((pc, cond_c, tgts[0], tgts[1]));
+                                                        patch_tramp_csel_br
+                                                            .push((pc, cond_c, tgts[0], tgts[1]));
                                                     }
-                                                } else if let Some(dat) = try_dual_arm(def_info[rn], csel_ep, cond_c, tgts[0], tgts[1]) {
+                                                } else if let Some(dat) = try_dual_arm(
+                                                    def_info[rn],
+                                                    csel_ep,
+                                                    cond_c,
+                                                    tgts[0],
+                                                    tgts[1],
+                                                ) {
                                                     patch_dual_arm_tramp.push(dat);
                                                 }
                                             } else if tgts.len() == 1 {
                                                 if !from_csel
                                                     && i >= 1
-                                                    && ((insns[i - 1] & 0xFFE0_0C00) == 0xF860_0800 || (insns[i - 1] & 0xFFC0_0000) == 0xF940_0000)
+                                                    && ((insns[i - 1] & 0xFFE0_0C00) == 0xF860_0800
+                                                        || (insns[i - 1] & 0xFFC0_0000)
+                                                            == 0xF940_0000)
                                                     && !internal_targets.contains(&pc)
                                                 {
                                                     patch_jpt_pairs.push((pc - 4, tgts[0]));
@@ -1630,9 +2041,13 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             }
                         }
                         if !matched {
-                            if let Some((v1_opt, v2_opt, cond_c, csel_ep)) = mem_csel[rn].or(csel_vals[rn]) {
-                                let t1_ok = v1_opt.filter(|&c| (c & 3) == 0 && is_text_range(elf, c));
-                                let t2_ok = v2_opt.filter(|&c| (c & 3) == 0 && is_text_range(elf, c));
+                            if let Some((v1_opt, v2_opt, cond_c, csel_ep)) =
+                                mem_csel[rn].or(csel_vals[rn])
+                            {
+                                let t1_ok =
+                                    v1_opt.filter(|&c| (c & 3) == 0 && is_text_range(elf, c));
+                                let t2_ok =
+                                    v2_opt.filter(|&c| (c & 3) == 0 && is_text_range(elf, c));
                                 let mut tgts = Vec::new();
                                 if let Some(t1) = t1_ok {
                                     tgts.push(t1);
@@ -1654,14 +2069,23 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                                 let mut patched_inline = false;
                                                 if i >= 1 && !internal_targets.contains(&pc) {
                                                     let w_prev = insns[i - 1];
-                                                    let prev_is_csel_rn = (w_prev & 0x7FE0_0800) == 0x1A80_0000
+                                                    let prev_is_csel_rn = (w_prev & 0x7FE0_0800)
+                                                        == 0x1A80_0000
                                                         && ((w_prev & 0x1F) as usize) == rn;
-                                                    let prev_is_dead_arith_rn = (8..=17).contains(&rn)
-                                                        && ((w_prev & 0x1F20_0000) == 0x0B00_0000 || (w_prev & 0x1F20_0000) == 0x0B20_0000)
+                                                    let prev_is_dead_arith_rn = (8..=17)
+                                                        .contains(&rn)
+                                                        && ((w_prev & 0x1F20_0000) == 0x0B00_0000
+                                                            || (w_prev & 0x1F20_0000)
+                                                                == 0x0B20_0000)
                                                         && ((w_prev >> 29) & 1) == 0
                                                         && ((w_prev & 0x1F) as usize) == rn;
                                                     if prev_is_csel_rn || prev_is_dead_arith_rn {
-                                                        patch_csel_br_pairs.push((pc - 4, cond_c, t1, t2));
+                                                        patch_csel_br_pairs.push((
+                                                            pc - 4,
+                                                            cond_c,
+                                                            t1,
+                                                            t2,
+                                                        ));
                                                         patched_inline = true;
                                                     } else if i >= 2
                                                         && (8..=17).contains(&rn)
@@ -1669,13 +2093,25 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                                         && is_safe_hoistable_insn(w_prev, rn)
                                                     {
                                                         let w_prev2 = insns[i - 2];
-                                                        let prev2_is_arith_or_csel_rn = ((w_prev2 & 0x1F) as usize) == rn
-                                                            && (((w_prev2 & 0x7FE0_0800) == 0x1A80_0000)
-                                                                || (((w_prev2 & 0x1F20_0000) == 0x0B00_0000
-                                                                    || (w_prev2 & 0x1F20_0000) == 0x0B20_0000)
+                                                        let prev2_is_arith_or_csel_rn = ((w_prev2
+                                                            & 0x1F)
+                                                            as usize)
+                                                            == rn
+                                                            && (((w_prev2 & 0x7FE0_0800)
+                                                                == 0x1A80_0000)
+                                                                || (((w_prev2 & 0x1F20_0000)
+                                                                    == 0x0B00_0000
+                                                                    || (w_prev2 & 0x1F20_0000)
+                                                                        == 0x0B20_0000)
                                                                     && ((w_prev2 >> 29) & 1) == 0));
                                                         if prev2_is_arith_or_csel_rn {
-                                                            patch_hoist_csel_br.push((pc - 8, w_prev, cond_c, t1, t2));
+                                                            patch_hoist_csel_br.push((
+                                                                pc - 8,
+                                                                w_prev,
+                                                                cond_c,
+                                                                t1,
+                                                                t2,
+                                                            ));
                                                             patched_inline = true;
                                                         }
                                                     }
@@ -1683,7 +2119,9 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                                                 if !patched_inline {
                                                     patch_tramp_csel_br.push((pc, cond_c, t1, t2));
                                                 }
-                                            } else if let Some(dat) = try_dual_arm(def_info[rn], csel_ep, cond_c, t1, t2) {
+                                            } else if let Some(dat) =
+                                                try_dual_arm(def_info[rn], csel_ep, cond_c, t1, t2)
+                                            {
                                                 patch_dual_arm_tramp.push(dat);
                                             }
                                         }
@@ -1695,7 +2133,9 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         }
                         // Case 3: Multi-way compiler `switch` jump tables
                         if !matched {
-                            if let Some(sw) = try_solve_compiler_switch(elf, f.start, f.end, &insns, i, rn) {
+                            if let Some(sw) =
+                                try_solve_compiler_switch(elf, f.start, f.end, &insns, i, rn)
+                            {
                                 let mut uniq = Vec::new();
                                 for &t in &sw.targets {
                                     if !uniq.contains(&t) {
@@ -1732,8 +2172,11 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                             last_arith[r] = None;
                         }
                     } else {
-                        let is_ldst_wb = ((insn & 0x3B20_0C00) == 0x3800_0400 || (insn & 0x3B20_0C00) == 0x3800_0C00)
-                            || ((insn & 0x3A00_0000) == 0x2800_0000 && ((insn >> 23) & 3) != 2 && ((insn >> 23) & 3) != 0);
+                        let is_ldst_wb = ((insn & 0x3B20_0C00) == 0x3800_0400
+                            || (insn & 0x3B20_0C00) == 0x3800_0C00)
+                            || ((insn & 0x3A00_0000) == 0x2800_0000
+                                && ((insn >> 23) & 3) != 2
+                                && ((insn >> 23) & 3) != 0);
                         if is_ldst_wb && rn < 31 && rn != 29 {
                             regs[rn] = None;
                             mem_vals[rn] = None;
@@ -1767,8 +2210,10 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                         if rd < 31 && rd != 29 && rd != 30 {
                             let is_uncond_b = (insn & 0xFC00_0000) == 0x1400_0000;
                             let is_ret_or_br = (insn & 0xFE1F_FC1F) == 0xD61F_0000;
-                            let is_sys_non_mrs = (insn & 0xFFC0_0000) == 0xD500_0000 && (insn & 0xFFF0_0000) != 0xD530_0000;
-                            let is_store_single = ((insn & 0x3B00_0000) == 0x3900_0000 || (insn & 0x3B00_0000) == 0x3800_0000)
+                            let is_sys_non_mrs = (insn & 0xFFC0_0000) == 0xD500_0000
+                                && (insn & 0xFFF0_0000) != 0xD530_0000;
+                            let is_store_single = ((insn & 0x3B00_0000) == 0x3900_0000
+                                || (insn & 0x3B00_0000) == 0x3800_0000)
                                 && ((insn >> 22) & 3) == 0;
                             let is_stp = (insn & 0x3A40_0000) == 0x2800_0000;
                             let is_simd_ldst = ((insn >> 26) & 1) == 1
@@ -1816,6 +2261,8 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                     adrp_pages,
                     data_bases,
                     stack_consts,
+                    stack_data_bases,
+                    stack_mem_vals: mem_stack,
                 };
                 let last_idx = b_end - 1;
                 let last_w = insns[last_idx];
@@ -1843,6 +2290,11 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
                     }
                 }
                 for sidx in succ_indices {
+                    if seeded_orphans && primary_reached.contains(&sidx) {
+                        // Never allow synthetically seeded dead/orphan padding blocks to clobber
+                        // already-converged primary entry-reachable basic blocks!
+                        continue;
+                    }
                     let ent = in_map
                         .entry(sidx)
                         .or_insert_with(BlockEntryConsts::unreached);
@@ -1864,11 +2316,14 @@ pub fn solve_binobf_and_jpt(elf: &Elf64) -> IndirectSolveResult {
             if !any_changed {
                 if !seeded_orphans {
                     seeded_orphans = true;
+                    for (&bidx, st) in &in_map {
+                        if st.reached {
+                            primary_reached.insert(bidx);
+                        }
+                    }
                     let mut seeded_any = false;
                     for &l in &leader_set {
-                        let ent = in_map
-                            .entry(l)
-                            .or_insert_with(BlockEntryConsts::unreached);
+                        let ent = in_map.entry(l).or_insert_with(BlockEntryConsts::unreached);
                         if !ent.reached {
                             *ent = BlockEntryConsts::entry();
                             seeded_any = true;
@@ -1986,7 +2441,8 @@ fn apply_trampoline_patches(
         let Some(b_to_tramp) = encode_b(br_va, tva) else {
             continue;
         };
-        if let (Some(bcond), Some(buncond)) = (encode_b_cond(tva, tt, cond), encode_b(tva + 4, tf)) {
+        if let (Some(bcond), Some(buncond)) = (encode_b_cond(tva, tt, cond), encode_b(tva + 4, tf))
+        {
             tramp_code.extend_from_slice(&bcond.to_le_bytes());
             tramp_code.extend_from_slice(&buncond.to_le_bytes());
             pending_br_rewrites.push((br_off, b_to_tramp, 0));
@@ -2155,7 +2611,9 @@ pub fn apply_indirect_patches(elf: &Elf64, res: &IndirectSolveResult, buf: &mut 
         }
     }
     for &(va, side_w, cond, tt, tf) in &res.patch_hoist_csel_br {
-        if let (Some(bcond), Some(buncond)) = (encode_b_cond(va + 4, tt, cond), encode_b(va + 8, tf)) {
+        if let (Some(bcond), Some(buncond)) =
+            (encode_b_cond(va + 4, tt, cond), encode_b(va + 8, tf))
+        {
             if let Some(o) = elf.va_to_offset(va) {
                 if o + 12 <= buf.len() {
                     buf[o..o + 4].copy_from_slice(&side_w.to_le_bytes());
@@ -2186,7 +2644,12 @@ pub fn apply_indirect_patches(elf: &Elf64, res: &IndirectSolveResult, buf: &mut 
             }
         }
     }
-    p_cnt += apply_trampoline_patches(elf, &res.patch_tramp_csel_br, &res.patch_dual_arm_tramp, buf);
+    p_cnt += apply_trampoline_patches(
+        elf,
+        &res.patch_tramp_csel_br,
+        &res.patch_dual_arm_tramp,
+        buf,
+    );
     p_cnt
 }
 
@@ -2197,7 +2660,7 @@ pub fn run_binobf_recover(
     out_md: Option<&str>,
     out_ida: Option<&str>,
     patch_out: Option<&str>,
-) {
+) -> Result<(), String> {
     let res = solve_binobf_and_jpt(elf);
     let total_edges: usize = res.resolved.values().map(|v| v.len()).sum();
     let pct = if res.total_br > 0 {
@@ -2209,37 +2672,84 @@ pub fn run_binobf_recover(
     if let Some(pp) = patch_out {
         let mut buf = elf.data.clone();
         let p_cnt = apply_indirect_patches(elf, &res, &mut buf);
-        if let Some(parent) = std::path::Path::new(pp).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(pp, &buf).expect("failed to write patched SO");
+        crate::cli::atomic_write_bytes(std::path::Path::new(pp), &buf)?;
         println!("Patched {} indirect branch sequences -> {}", p_cnt, pp);
     }
 
     if let Some(p) = out_md {
         let mut md = String::new();
-        md.push_str(&format!("# `{}` BINOBF / JPT 全量静态分支还原清单\n\n", elf_name));
-        md.push_str(&format!("- 含 `BR` 的 FDE 函数：**{}**\n", res.funcs_with_br));
+        md.push_str(&format!(
+            "# `{}` BINOBF / JPT 全量静态分支还原清单\n\n",
+            elf_name
+        ));
+        md.push_str(&format!(
+            "- 含 `BR` 的 FDE 函数：**{}**\n",
+            res.funcs_with_br
+        ));
         md.push_str(&format!("- 总 `BR` 站点：**{}**\n", res.total_br));
-        md.push_str(&format!("- 成功还原 `BR` 站点：**{}**（**{:.2}%**）\n", res.resolved.len(), pct));
-        md.push_str(&format!("- 恢复 `BR -> Target` 总边数：**{}**\n", total_edges));
-        md.push_str(&format!("- 恢复多路 `switch` 跳表数：**{}**\n", res.switch_tables.len()));
-        md.push_str(&format!("- 折叠 MBA `BLR` 直接调用站点：**{}**\n", res.resolved_blr.len()));
-        md.push_str(&format!("- 可原位补丁 BINOBF 四元组：**{}**\n", res.patch_quads.len()));
-        md.push_str(&format!("- 可原位补丁 BINOBF 无条件三元组：**{}**\n", res.patch_binobf_triples.len()));
-        md.push_str(&format!("- 可原位补丁 JPT 三元组：**{}**\n", res.patch_triples_jpt.len()));
-        md.push_str(&format!("- 可原位补丁 JPT 无条件二元组：**{}**\n", res.patch_jpt_pairs.len()));
-        md.push_str(&format!("- 可原位补丁 Themis `CSEL+BR` 双路对：**{}**\n", res.patch_csel_br_pairs.len()));
-        md.push_str(&format!("- 可原位补丁 Themis 指令提升三元组：**{}**\n", res.patch_hoist_csel_br.len()));
-        md.push_str(&format!("- 可 EOF 零重定位跳板段补丁双目标 `BR`：**{}**\n", res.patch_tramp_csel_br.len()));
-        md.push_str(&format!("- 可 EOF 双臂副作用复制跳板补丁 `BR`：**{}**\n", res.patch_dual_arm_tramp.len()));
-        md.push_str(&format!("- 可原位补丁单指令 `BR -> B`：**{}**\n\n", res.patch_single_br.len()));
+        md.push_str(&format!(
+            "- 成功还原 `BR` 站点：**{}**（**{:.2}%**）\n",
+            res.resolved.len(),
+            pct
+        ));
+        md.push_str(&format!(
+            "- 恢复 `BR -> Target` 总边数：**{}**\n",
+            total_edges
+        ));
+        md.push_str(&format!(
+            "- 恢复多路 `switch` 跳表数：**{}**\n",
+            res.switch_tables.len()
+        ));
+        md.push_str(&format!(
+            "- 折叠 MBA `BLR` 直接调用站点：**{}**\n",
+            res.resolved_blr.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 BINOBF 四元组：**{}**\n",
+            res.patch_quads.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 BINOBF 无条件三元组：**{}**\n",
+            res.patch_binobf_triples.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 JPT 三元组：**{}**\n",
+            res.patch_triples_jpt.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 JPT 无条件二元组：**{}**\n",
+            res.patch_jpt_pairs.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 Themis `CSEL+BR` 双路对：**{}**\n",
+            res.patch_csel_br_pairs.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁 Themis 指令提升三元组：**{}**\n",
+            res.patch_hoist_csel_br.len()
+        ));
+        md.push_str(&format!(
+            "- 可 EOF 零重定位跳板段补丁双目标 `BR`：**{}**\n",
+            res.patch_tramp_csel_br.len()
+        ));
+        md.push_str(&format!(
+            "- 可 EOF 双臂副作用复制跳板补丁 `BR`：**{}**\n",
+            res.patch_dual_arm_tramp.len()
+        ));
+        md.push_str(&format!(
+            "- 可原位补丁单指令 `BR -> B`：**{}**\n\n",
+            res.patch_single_br.len()
+        ));
         md.push_str("| `BR` VA | 目标列表 |\n|---|---|\n");
         for (br, tgts) in res.resolved.iter().take(500) {
-            let s = tgts.iter().map(|t| format!("`0x{:08x}`", t)).collect::<Vec<_>>().join(", ");
+            let s = tgts
+                .iter()
+                .map(|t| format!("`0x{:08x}`", t))
+                .collect::<Vec<_>>()
+                .join(", ");
             md.push_str(&format!("| `0x{:08x}` | {} |\n", br, s));
         }
-        crate::write_out(
+        crate::cli::write_out_checked(
             Some(p),
             &md,
             &format!(
@@ -2247,7 +2757,7 @@ pub fn run_binobf_recover(
                 res.resolved.len(), res.total_br, pct, total_edges,
                 res.patch_quads.len(), res.patch_binobf_triples.len(), res.patch_triples_jpt.len(), res.patch_jpt_pairs.len(), p
             ),
-        );
+        )?;
     } else {
         println!(
             "BINOBF/JPT recover: {}/{} BR sites ({:.2}%), {} edges, switches={}, quads={}, btriples={}, jtriples={}, jpairs={}",
@@ -2259,11 +2769,254 @@ pub fn run_binobf_recover(
     if let Some(ip) = out_ida {
         let mut py = String::from("import idc, ida_xref\nEDGES = {\n");
         for (br, tgts) in &res.resolved {
-            let s = tgts.iter().map(|t| format!("0x{:08x}", t)).collect::<Vec<_>>().join(", ");
+            let s = tgts
+                .iter()
+                .map(|t| format!("0x{:08x}", t))
+                .collect::<Vec<_>>()
+                .join(", ");
             py.push_str(&format!("    0x{:08x}: [{}],\n", br, s));
         }
         py.push_str("}\nn = 0\nfor br, tgts in EDGES.items():\n    idc.set_cmt(br, 'IND_BR -> ' + ', '.join(f'0x{t:08x}' for t in tgts), 0)\n    for t in tgts:\n        ida_xref.add_cref(br, t, ida_xref.fl_JN | ida_xref.XREF_USER)\n        n += 1\nprint(f'Applied {n} xrefs across {len(EDGES)} BR sites')\n");
         py.push_str(&emit_ida_switch_info_py(&res.switch_tables));
-        crate::write_out(Some(ip), &py, &format!("Wrote IDA apply script ({} sites, {} switches) -> {}", res.resolved.len(), res.switch_tables.len(), ip));
+        crate::cli::write_out_checked(
+            Some(ip),
+            &py,
+            &format!(
+                "Wrote IDA apply script ({} sites, {} switches) -> {}",
+                res.resolved.len(),
+                res.switch_tables.len(),
+                ip
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Precisely classify indirect-branch usage to distinguish standard Clang/LLVM `PIC_SWITCH` tables
+/// (e.g. `libc++_shared.so`) from genuine `BINOBF_ARITH` (`CSEL+LDR+ADD/SUB+BR`) and `.data` `DATA_JPT`
+/// pointer-table obfuscation (e.g. `libtersafe.so`, `libthemis.so`).
+pub fn classify_indirect_obfuscation(
+    scan: &BinobfScanResult,
+    solved: &IndirectSolveResult,
+) -> (&'static str, bool) {
+    let obf_patchables = solved.patch_quads.len()
+        + solved.patch_binobf_triples.len()
+        + solved.patch_triples_jpt.len()
+        + solved.patch_jpt_pairs.len()
+        + solved.patch_csel_br_pairs.len()
+        + solved.patch_hoist_csel_br.len()
+        + solved.patch_tramp_csel_br.len()
+        + solved.patch_dual_arm_tramp.len()
+        + solved.patch_single_br.len();
+
+    if scan.full_chain_br >= 8 && obf_patchables >= 20 {
+        ("BINOBF+JPT", true)
+    } else if scan.full_chain_br >= 5
+        || (scan.full_chain_br >= 2 && scan.arith_br >= 20 && obf_patchables >= 5)
+    {
+        ("BINOBF_ARITH", true)
+    } else if obf_patchables >= 15
+        || (obf_patchables >= 5 && solved.total_br > 0 && obf_patchables * 2 >= solved.total_br)
+    {
+        ("DATA_JPT", true)
+    } else if !solved.switch_tables.is_empty() || scan.total_br >= 10 {
+        ("PIC_SWITCH", false)
+    } else {
+        ("NONE", false)
+    }
+}
+
+/// Emit a dependency-free Ghidra Python script applying recovered `BR` / `BLR` xrefs and EOL comments.
+pub fn emit_ghidra_indirect_py(
+    elf_name: &str,
+    resolved: &BTreeMap<u64, Vec<u64>>,
+    resolved_blr: &BTreeMap<u64, u64>,
+) -> String {
+    let mut py = format!(
+        "# Auto-generated by tersafe-re v{} for Ghidra: indirect BR/BLR xrefs for {}\nfrom ghidra.program.model.symbol import RefType, SourceType\nfrom ghidra.program.model.listing import CodeUnit\n\nbase = currentProgram.getImageBase().getOffset()\nrm = currentProgram.getReferenceManager()\nlisting = currentProgram.getListing()\n\nBR_EDGES = {{\n",
+        env!("CARGO_PKG_VERSION"),
+        elf_name.replace('\n', " ")
+    );
+    for (br, tgts) in resolved {
+        let s = tgts
+            .iter()
+            .map(|t| format!("0x{:08x}", t))
+            .collect::<Vec<_>>()
+            .join(", ");
+        py.push_str(&format!("    0x{:08x}: [{}],\n", br, s));
+    }
+    py.push_str("}\nBLR_EDGES = {\n");
+    for (blr, tgt) in resolved_blr {
+        py.push_str(&format!("    0x{:08x}: 0x{:08x},\n", blr, tgt));
+    }
+    py.push_str(
+        "}\nfor br_rva, tgts in BR_EDGES.items():\n    from_addr = toAddr(base + br_rva)\n    cu = listing.getCodeUnitAt(from_addr)\n    if cu is not None:\n        cu.setComment(CodeUnit.EOL_COMMENT, 'IND_BR -> ' + ', '.join('0x%08x' % t for t in tgts))\n    for t_rva in tgts:\n        rm.addMemoryReference(from_addr, toAddr(base + t_rva), RefType.COMPUTED_JUMP, SourceType.USER_DEFINED, 0)\nfor blr_rva, t_rva in BLR_EDGES.items():\n    from_addr = toAddr(base + blr_rva)\n    rm.addMemoryReference(from_addr, toAddr(base + t_rva), RefType.COMPUTED_CALL, SourceType.USER_DEFINED, 0)\nprint('Applied %d BR sites and %d BLR sites in Ghidra' % (len(BR_EDGES), len(BLR_EDGES)))\n",
+    );
+    py
+}
+
+pub fn render_binobf_json(
+    elf_name: &str,
+    scan: &BinobfScanResult,
+    res: &IndirectSolveResult,
+) -> String {
+    let (kind, is_obf) = classify_indirect_obfuscation(scan, res);
+    let mut j = String::from("{\n");
+    j.push_str(&format!(
+        "  \"file\": \"{}\",\n",
+        elf_name.replace('\\', "\\\\").replace('"', "\\\"")
+    ));
+    j.push_str(&format!("  \"obfuscation_kind\": \"{}\",\n", kind));
+    j.push_str(&format!("  \"is_binobf\": {},\n", is_obf));
+    j.push_str(&format!("  \"funcs_with_br\": {},\n", res.funcs_with_br));
+    j.push_str(&format!("  \"total_br\": {},\n", res.total_br));
+    j.push_str(&format!("  \"resolved_br\": {},\n", res.resolved.len()));
+    j.push_str(&format!(
+        "  \"resolved_blr\": {},\n",
+        res.resolved_blr.len()
+    ));
+    j.push_str(&format!(
+        "  \"switch_tables\": {},\n",
+        res.switch_tables.len()
+    ));
+    j.push_str("  \"edges\": {\n");
+    for (idx, (br, tgts)) in res.resolved.iter().enumerate() {
+        let comma = if idx + 1 < res.resolved.len() {
+            ","
+        } else {
+            ""
+        };
+        let ts = tgts
+            .iter()
+            .map(|t| format!("\"0x{:08x}\"", t))
+            .collect::<Vec<_>>()
+            .join(", ");
+        j.push_str(&format!("    \"0x{:08x}\": [{}]{}\n", br, ts, comma));
+    }
+    j.push_str("  }\n}\n");
+    j
+}
+
+pub fn run_binobf_recover_ext(
+    elf: &Elf64,
+    elf_name: &str,
+    out_md: Option<&str>,
+    out_ida: Option<&str>,
+    out_ghidra: Option<&str>,
+    out_json: Option<&str>,
+    patch_out: Option<&str>,
+) -> Result<(), String> {
+    run_binobf_recover(elf, elf_name, out_md, out_ida, patch_out)?;
+    if out_ghidra.is_some() || out_json.is_some() {
+        let scan = scan_binobf(elf);
+        let res = solve_binobf_and_jpt(elf);
+        if let Some(gp) = out_ghidra {
+            let gpy = emit_ghidra_indirect_py(elf_name, &res.resolved, &res.resolved_blr);
+            crate::cli::write_out_checked(
+                Some(gp),
+                &gpy,
+                &format!(
+                    "Wrote Ghidra apply script ({} sites) -> {}",
+                    res.resolved.len(),
+                    gp
+                ),
+            )?;
+        }
+        if let Some(jp) = out_json {
+            let jtxt = render_binobf_json(elf_name, &scan, &res);
+            crate::cli::write_out_checked(
+                Some(jp),
+                &jtxt,
+                &format!("Wrote BINOBF/JPT JSON report -> {}", jp),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cross_block_stack_spill_sccp_resolves_indirect_br() {
+        // Function @ 0x1000:
+        //   0x1000: ADR  x8, 0x101c       (0x1000_00E8) -> target = 0x101c
+        //   0x1004: STR  x8, [sp, #16]    (0xF900_0BE8) -> spill target onto stack slot sp+16
+        //   0x1008: B    0x1010           (0x1400_0002) -> cross basic block!
+        //   0x100c: NOP                   (0xD503_201F)
+        //   0x1010: LDR  x9, [sp, #16]    (0xF940_0BE9) -> reload from stack slot sp+16 in BB2
+        //   0x1014: BR   x9               (0xD61F_0120) -> must resolve to 0x101c!
+        //   0x1018: NOP                   (0xD503_201F)
+        //   0x101c: MOV  w0, #1           (0x5280_0020)
+        //   0x1020: RET                   (0xD65F_03C0)
+        let mut raw = Vec::new();
+        for w in [
+            0x1000_00E8u32,
+            0xF900_0BE8,
+            0x1400_0002,
+            0xD503_201F,
+            0xF940_0BE9,
+            0xD61F_0120,
+            0xD503_201F,
+            0x5280_0020,
+            0xD65F_03C0,
+        ] {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = Elf64::from_raw_arm64(raw, 0x1000).unwrap();
+        let solved = solve_binobf_and_jpt(&elf);
+        assert_eq!(solved.total_br, 1);
+        assert_eq!(solved.resolved.get(&0x1014), Some(&vec![0x101c]));
+    }
+
+    #[test]
+    fn test_obfuscation_classifier_separates_pic_switch_from_data_jpt() {
+        let std_scan = BinobfScanResult {
+            total_br: 172,
+            arith_br: 48,
+            full_chain_br: 0,
+            sites_by_func: BTreeMap::new(),
+            syscalls: Vec::new(),
+            syscall_counts: BTreeMap::new(),
+        };
+        let mut std_solved = IndirectSolveResult {
+            funcs_with_br: 30,
+            total_br: 172,
+            resolved: BTreeMap::new(),
+            resolved_blr: BTreeMap::new(),
+            switch_tables: Vec::new(),
+            patch_quads: Vec::new(),
+            patch_binobf_triples: Vec::new(),
+            patch_triples_jpt: Vec::new(),
+            patch_jpt_pairs: Vec::new(),
+            patch_csel_br_pairs: Vec::new(),
+            patch_hoist_csel_br: Vec::new(),
+            patch_tramp_csel_br: Vec::new(),
+            patch_dual_arm_tramp: Vec::new(),
+            patch_single_br: vec![(0x1000, 0x1008), (0x2000, 0x2008)],
+            patch_blr_calls: Vec::new(),
+        };
+        // libc++_shared.so profile: 48 arith_br from PIC switches, only 2 single patches, 0 full_chain
+        assert_eq!(
+            classify_indirect_obfuscation(&std_scan, &std_solved),
+            ("PIC_SWITCH", false)
+        );
+
+        // libtersafe.so / libthemis.so profile: hundreds of DATA_JPT patches, 0 arith_br
+        let jpt_scan = BinobfScanResult {
+            total_br: 2027,
+            arith_br: 4,
+            full_chain_br: 0,
+            sites_by_func: BTreeMap::new(),
+            syscalls: Vec::new(),
+            syscall_counts: BTreeMap::new(),
+        };
+        std_solved.total_br = 2027;
+        std_solved.patch_jpt_pairs = vec![(0x3000, 0x3020); 1800];
+        assert_eq!(
+            classify_indirect_obfuscation(&jpt_scan, &std_solved),
+            ("DATA_JPT", true)
+        );
     }
 }

@@ -16,7 +16,6 @@ use crate::qimei::{decrypt_qimei_pool, scan_direct_syscalls, SyscallHit};
 use crate::strings::{decode_adrp_page, find_all_decryptors, scan_and_decrypt_all};
 use crate::tprt_strings::{auto_locate_tprt_pool, decrypt_tprt_pool};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 pub const CAT_FRIDA: &str = "Anti-Frida / Hook / Zygisk";
@@ -28,7 +27,7 @@ pub const CAT_INTEG: &str = "APK Integrity / Signature / ClassLoader";
 pub const CAT_PROC: &str = "Proc / Maps / Inotify / Env";
 pub const CAT_CHEAT: &str = "Anti-Cheat / Switch / Report / Kill-SVC";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DetectOptions {
     pub tprt_disp: Option<u64>,
     pub tprt_pool: Option<u64>,
@@ -36,19 +35,6 @@ pub struct DetectOptions {
     pub qimei_pool: Option<u64>,
     pub extra_va_strings: BTreeMap<u64, String>,
     pub extra_ptr_strings: BTreeMap<u64, String>,
-}
-
-impl Default for DetectOptions {
-    fn default() -> Self {
-        Self {
-            tprt_disp: None,
-            tprt_pool: None,
-            tprt_table: None,
-            qimei_pool: None,
-            extra_va_strings: BTreeMap::new(),
-            extra_ptr_strings: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +79,7 @@ fn contains_token_ci(hay: &str, needle: &str) -> bool {
     while i + n.len() <= h.len() {
         let mut ok = true;
         for j in 0..n.len() {
-            if h[i + j].to_ascii_lowercase() != n[j].to_ascii_lowercase() {
+            if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 ok = false;
                 break;
             }
@@ -443,7 +429,9 @@ fn resolve_imm_back(data: &[u8], sec_off: usize, idx_bytes: usize, reg: usize) -
         let p = idx_bytes - k * 4;
         let w = r_u32(data, sec_off + p);
         // Stop at branch/ret unless target is callee-saved
-        if ((w & 0xFC00_0000) == 0x9400_0000 || (w & 0xFC00_0000) == 0x1400_0000 || w == 0xD65F_03C0)
+        if ((w & 0xFC00_0000) == 0x9400_0000
+            || (w & 0xFC00_0000) == 0x1400_0000
+            || w == 0xD65F_03C0)
             && target_reg < 19
         {
             break;
@@ -514,7 +502,8 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
         // ADRP Xr, page; ADD Xr, Xr, #off
         if let Some(page) = decode_adrp_page(t_va + p as u64, w0) {
             let rd0 = w0 & 0x1F;
-            if (w1 & 0xFF80_0000) == 0x9100_0000 && ((w1 >> 5) & 0x1F) == rd0 && (w1 & 0x1F) == rd0 {
+            if (w1 & 0xFF80_0000) == 0x9100_0000 && ((w1 >> 5) & 0x1F) == rd0 && (w1 & 0x1F) == rd0
+            {
                 let sh = if ((w1 >> 22) & 1) != 0 { 12 } else { 0 };
                 let target_va = page + ((((w1 >> 10) & 0xFFF) as u64) << sh);
                 if target_va >= d_va && target_va < d_va + data_sec.sh_size {
@@ -531,7 +520,7 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
                         // MOVZ Wk, #imm16 (candidate key loaded into register)
                         if (wi & 0x7F80_0000) == 0x5280_0000 {
                             let kr = (wi & 0x1F) as usize;
-                            let imm = ((wi >> 5) & 0xFFFF) as u32;
+                            let imm = (wi >> 5) & 0xFFFF;
                             if imm > 0 && imm < 0x100 {
                                 key_regs.insert(kr, imm as u8);
                                 if key.is_none() {
@@ -550,7 +539,7 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
                         // CMP Xr/Wr, #imm12 -> SUBS XZR/WZR, Rn, #imm (0x7100_001F)
                         if (wi & 0x7F80_001F) == 0x7100_001F {
                             let imm = ((wi >> 10) & 0xFFF) as usize;
-                            if imm >= 2 && imm <= 512 {
+                            if (2..=512).contains(&imm) {
                                 max_len = Some(imm);
                             }
                         }
@@ -581,7 +570,10 @@ fn decrypt_simple_data_xor_loops(elf: &Elf64) -> BTreeMap<u64, String> {
                             let off_in_data = (target_va - d_va) as usize;
                             let len = max_len.unwrap_or_else(|| {
                                 let mut c = 0usize;
-                                while off_in_data + c < work.len() && c < 256 && work[off_in_data + c] != 0 {
+                                while off_in_data + c < work.len()
+                                    && c < 256
+                                    && work[off_in_data + c] != 0
+                                {
                                     c += 1;
                                 }
                                 c
@@ -640,7 +632,7 @@ fn find_qimei_decryptor_va(elf: &Elf64, pool_va: u64) -> Option<u64> {
     let _ = pool_va;
     // Choose a high-frequency callee whose first 24 insns contain `sxtw` or pool ref patterns
     let mut cands: Vec<(usize, u64)> = counts.into_iter().map(|(v, c)| (c, v)).collect();
-    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    cands.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
     for (cnt, va) in cands.into_iter().take(20) {
         if cnt < 40 {
             break;
@@ -707,7 +699,11 @@ fn suggest_func_name(
     format!("det_svc_{:x}", va)
 }
 
-pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptions) -> DetectReport {
+pub fn scan_detection_functions(
+    elf: &Elf64,
+    file_name: &str,
+    opts: &DetectOptions,
+) -> DetectReport {
     let plt_map = find_plt_targets(elf);
     let all_svcs = scan_direct_syscalls(elf);
 
@@ -722,7 +718,10 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
             let (refs, _wrappers) = scan_and_decrypt_all(elf, pva, &ace_decs);
             for r in &refs {
                 if r.checksum_ok {
-                    let fva = elf.find_func_by_va(r.call_va).map(|f| f.start).unwrap_or(r.call_va);
+                    let fva = elf
+                        .find_func_by_va(r.call_va)
+                        .map(|f| f.start)
+                        .unwrap_or(r.call_va);
                     func_strings.entry(fva).or_default().push(r.text.clone());
                     mapped_str_refs += 1;
                 }
@@ -754,7 +753,11 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                         }
                     }
                 }
-                string_source = format!("tprt_pool(disp=0x{:08x}, {} strings)", disp, res.entries.len());
+                string_source = format!(
+                    "tprt_pool(disp=0x{:08x}, {} strings)",
+                    disp,
+                    res.entries.len()
+                );
             }
         }
     }
@@ -786,7 +789,8 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                                     .and_then(|k| key_off_to_txt.get(&k))
                                     .or_else(|| w0.and_then(|k| off_to_txt.get(&k)));
                                 if let Some(s) = matched {
-                                    let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
+                                    let fva =
+                                        elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
                                     func_strings.entry(fva).or_default().push(s.clone());
                                     mapped_str_refs += 1;
                                 }
@@ -795,7 +799,12 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                         p += 4;
                     }
                 }
-                string_source = format!("qimei_pool(0x{:08x}, dec=0x{:08x}, {} entries)", pool_va, dec_va, entries.len());
+                string_source = format!(
+                    "qimei_pool(0x{:08x}, dec=0x{:08x}, {} entries)",
+                    pool_va,
+                    dec_va,
+                    entries.len()
+                );
             }
         }
     }
@@ -841,7 +850,10 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                         mapped_str_refs += 1;
                     } else if let Some(s) = elf.va_to_offset(va).and_then(|_| {
                         let c = elf.read_cstr_va(va);
-                        if c.len() >= 4 && c.len() <= 160 && c.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+                        if c.len() >= 4
+                            && c.len() <= 160
+                            && c.bytes().all(|b| (0x20..0x7F).contains(&b))
+                        {
                             Some(c)
                         } else {
                             None
@@ -864,7 +876,9 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                         let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
                         func_strings.entry(fva).or_default().push(ps.clone());
                         mapped_str_refs += 1;
-                    } else if elf.va_to_offset(slot_va).is_some() || elf.rela_relative.contains_key(&slot_va) {
+                    } else if elf.va_to_offset(slot_va).is_some()
+                        || elf.rela_relative.contains_key(&slot_va)
+                    {
                         let tva = elf.read_ptr_resolved(slot_va);
                         if let Some(xs) = xor_data.get(&tva) {
                             let fva = elf.find_func_by_va(pc).map(|f| f.start).unwrap_or(pc);
@@ -924,7 +938,13 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
         if plts.iter().any(|p| {
             matches!(
                 p.as_str(),
-                "ptrace" | "inotify_init" | "inotify_init1" | "inotify_add_watch" | "dl_iterate_phdr" | "mincore" | "popen"
+                "ptrace"
+                    | "inotify_init"
+                    | "inotify_init1"
+                    | "inotify_add_watch"
+                    | "dl_iterate_phdr"
+                    | "mincore"
+                    | "popen"
             )
         }) {
             cand_vas.insert(fva);
@@ -935,7 +955,11 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
     let mut functions = Vec::new();
 
     for fva in cand_vas {
-        let fsize = elf.find_func_by_va(fva).filter(|f| f.start == fva).map(|f| f.size).unwrap_or(0);
+        let fsize = elf
+            .find_func_by_va(fva)
+            .filter(|f| f.start == fva)
+            .map(|f| f.size)
+            .unwrap_or(0);
         let export_name = elf.addr_to_name.get(&fva).cloned().unwrap_or_default();
 
         let mut seen_s = BTreeSet::new();
@@ -962,19 +986,40 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
             .unwrap_or_default();
 
         // Syscall & PLT driven classification
-        if svcs.iter().any(|x| x.2 == "ptrace" || x.2 == "seccomp") || plts.iter().any(|p| p == "ptrace") {
-            matched.entry(CAT_DEBUG).or_default().push("[API/SVC:ptrace/seccomp]".to_string());
-        }
-        if svcs.iter().any(|x| x.2 == "inotify_add_watch" || x.2 == "mincore")
-            || plts.iter().any(|p| p.starts_with("inotify_") || p == "mincore")
+        if svcs.iter().any(|x| x.2 == "ptrace" || x.2 == "seccomp")
+            || plts.iter().any(|p| p == "ptrace")
         {
-            matched.entry(CAT_PROC).or_default().push("[API/SVC:inotify/mincore]".to_string());
+            matched
+                .entry(CAT_DEBUG)
+                .or_default()
+                .push("[API/SVC:ptrace/seccomp]".to_string());
+        }
+        if svcs
+            .iter()
+            .any(|x| x.2 == "inotify_add_watch" || x.2 == "mincore")
+            || plts
+                .iter()
+                .any(|p| p.starts_with("inotify_") || p == "mincore")
+        {
+            matched
+                .entry(CAT_PROC)
+                .or_default()
+                .push("[API/SVC:inotify/mincore]".to_string());
         }
         if plts.iter().any(|p| p == "dl_iterate_phdr") {
-            matched.entry(CAT_FRIDA).or_default().push("[PLT:dl_iterate_phdr]".to_string());
+            matched
+                .entry(CAT_FRIDA)
+                .or_default()
+                .push("[PLT:dl_iterate_phdr]".to_string());
         }
-        if svcs.iter().any(|x| x.2 == "exit_group" || x.2 == "kill" || x.2 == "tgkill") {
-            matched.entry(CAT_CHEAT).or_default().push(format!("[KILL_SVC:x{}]", svcs.len()));
+        if svcs
+            .iter()
+            .any(|x| x.2 == "exit_group" || x.2 == "kill" || x.2 == "tgkill")
+        {
+            matched
+                .entry(CAT_CHEAT)
+                .or_default()
+                .push(format!("[KILL_SVC:x{}]", svcs.len()));
         }
         if !svcs.is_empty() && matched.is_empty() {
             let tag = svcs
@@ -984,7 +1029,10 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(",");
-            matched.entry(CAT_PROC).or_default().push(format!("[SVC:{}]", tag));
+            matched
+                .entry(CAT_PROC)
+                .or_default()
+                .push(format!("[SVC:{}]", tag));
         }
 
         if matched.is_empty() {
@@ -995,7 +1043,8 @@ pub fn scan_detection_functions(elf: &Elf64, file_name: &str, opts: &DetectOptio
         for &c in &categories {
             *cat_counts.entry(c).or_insert(0) += 1;
         }
-        let score = matched.values().map(|v| v.len()).sum::<usize>() * 2 + svcs.len() * 3 + plts.len();
+        let score =
+            matched.values().map(|v| v.len()).sum::<usize>() * 2 + svcs.len() * 3 + plts.len();
         let suggested_name = suggest_func_name(fva, &export_name, &categories, &matched, &svcs);
         let callers: Vec<u64> = callers_map
             .get(&fva)
@@ -1051,11 +1100,20 @@ fn json_escape(s: &str) -> String {
 
 pub fn render_detect_markdown(rep: &DetectReport) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# `{}` 检测功能函数自动扫描报告\n\n", rep.file_name));
+    md.push_str(&format!(
+        "# `{}` 检测功能函数自动扫描报告\n\n",
+        rep.file_name
+    ));
     md.push_str(&format!("- `.eh_frame` FDE 总数：**{}**\n", rep.total_fdes));
-    md.push_str(&format!("- 命中检测/敏感函数：**{}**\n", rep.functions.len()));
+    md.push_str(&format!(
+        "- 命中检测/敏感函数：**{}**\n",
+        rep.functions.len()
+    ));
     md.push_str(&format!("- 直调 `SVC #0` 总数：**{}**\n", rep.total_svcs));
-    md.push_str(&format!("- 字符串来源：`{}`（映射引用 **{}**，`.data` XOR 解密 **{}**）\n\n", rep.string_source, rep.mapped_str_refs, rep.xor_data_strings));
+    md.push_str(&format!(
+        "- 字符串来源：`{}`（映射引用 **{}**，`.data` XOR 解密 **{}**）\n\n",
+        rep.string_source, rep.mapped_str_refs, rep.xor_data_strings
+    ));
 
     md.push_str("## 一、按 8 大检测维度统计\n\n");
     md.push_str("| 检测类别 | 命中函数数 |\n|---|---:|\n");
@@ -1099,11 +1157,21 @@ pub fn render_detect_markdown(rep: &DetectReport) -> String {
         ));
     }
     if !rep.all_svcs.is_empty() {
-        md.push_str(&format!("\n## 三、直调 `SVC #0` 明细（共 {} 处）\n\n", rep.all_svcs.len()));
+        md.push_str(&format!(
+            "\n## 三、直调 `SVC #0` 明细（共 {} 处）\n\n",
+            rep.all_svcs.len()
+        ));
         md.push_str("| SVC VA | 所属函数 VA | Syscall 号 | 名称 |\n|---|---|---:|---|\n");
         for s in rep.all_svcs.iter().take(120) {
-            let nr_s = if s.nr == u32::MAX { "dynamic".to_string() } else { s.nr.to_string() };
-            md.push_str(&format!("| `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n", s.insn_va, s.func_va, nr_s, s.sys_name));
+            let nr_s = if s.nr == u32::MAX {
+                "dynamic".to_string()
+            } else {
+                s.nr.to_string()
+            };
+            md.push_str(&format!(
+                "| `0x{:08x}` | `0x{:08x}` | {} | `{}` |\n",
+                s.insn_va, s.func_va, nr_s, s.sys_name
+            ));
         }
     }
     md
@@ -1112,7 +1180,11 @@ pub fn render_detect_markdown(rep: &DetectReport) -> String {
 pub fn render_detect_ida_py(rep: &DetectReport) -> String {
     let mut py = String::new();
     py.push_str("# -*- coding: utf-8 -*-\n");
-    py.push_str(&format!("# Auto-generated by tersafe-re v{} detect-scan for {}\n", env!("CARGO_PKG_VERSION"), rep.file_name));
+    py.push_str(&format!(
+        "# Auto-generated by tersafe-re v{} detect-scan for {}\n",
+        env!("CARGO_PKG_VERSION"),
+        rep.file_name
+    ));
     py.push_str("import ida_funcs, ida_name, idc\n\n");
     py.push_str("ITEMS = [\n");
     for f in rep.functions.iter().take(300) {
@@ -1121,7 +1193,11 @@ pub fn render_detect_ida_py(rep: &DetectReport) -> String {
         for list in f.matched_strings.values() {
             for s in list.iter().take(2) {
                 if samp.len() < 4 {
-                    samp.push(s.replace('\\', "\\\\").replace('"', "'").replace('\n', " ").replace('\r', " "));
+                    samp.push(
+                        s.replace('\\', "\\\\")
+                            .replace('"', "'")
+                            .replace(['\n', '\r'], " "),
+                    );
                 }
             }
         }
@@ -1141,15 +1217,55 @@ pub fn render_detect_ida_py(rep: &DetectReport) -> String {
     py
 }
 
+pub fn render_detect_ghidra_py(rep: &DetectReport) -> String {
+    let mut py = format!(
+        "# Auto-generated by tersafe-re v{} for Ghidra: security/anti-cheat annotations for {}\nfrom ghidra.program.model.symbol import SourceType\nfrom ghidra.program.model.listing import CodeUnit\n\nbase = currentProgram.getImageBase().getOffset()\nfm = currentProgram.getFunctionManager()\nlisting = currentProgram.getListing()\n\nITEMS = [\n",
+        env!("CARGO_PKG_VERSION"),
+        rep.file_name
+    );
+    for f in &rep.functions {
+        let cats = f.categories.join(" | ");
+        let cmt = format!("[DETECTION score={}] {}", f.score, cats);
+        let do_rename = if f.export_name.is_empty() {
+            "True"
+        } else {
+            "False"
+        };
+        py.push_str(&format!(
+            "    (0x{:08x}, \"{}\", {}, \"{}\"),\n",
+            f.va,
+            json_escape(&f.suggested_name),
+            do_rename,
+            json_escape(&cmt)
+        ));
+    }
+    py.push_str(
+        "]\ncnt = 0\nfor rva, name, do_ren, cmt in ITEMS:\n    addr = toAddr(base + rva)\n    fn = fm.getFunctionAt(addr)\n    if fn is None:\n        fn = createFunction(addr, name if do_ren else None)\n    if fn is not None and do_ren:\n        fn.setName(name, SourceType.USER_DEFINED)\n    cu = listing.getCodeUnitAt(addr)\n    if cu is not None:\n        cu.setComment(CodeUnit.PLATE_COMMENT, cmt)\n    cnt += 1\nprint('[+] Applied %d detection annotations in Ghidra.' % cnt)\n",
+    );
+    py
+}
+
 pub fn render_detect_json(rep: &DetectReport) -> String {
     let mut out = String::new();
     out.push_str("{\n");
-    out.push_str(&format!("  \"file\": \"{}\",\n", json_escape(&rep.file_name)));
+    out.push_str(&format!(
+        "  \"file\": \"{}\",\n",
+        json_escape(&rep.file_name)
+    ));
     out.push_str(&format!("  \"total_fdes\": {},\n", rep.total_fdes));
     out.push_str(&format!("  \"total_svcs\": {},\n", rep.total_svcs));
-    out.push_str(&format!("  \"string_source\": \"{}\",\n", json_escape(&rep.string_source)));
-    out.push_str(&format!("  \"mapped_str_refs\": {},\n", rep.mapped_str_refs));
-    out.push_str(&format!("  \"xor_data_strings\": {},\n", rep.xor_data_strings));
+    out.push_str(&format!(
+        "  \"string_source\": \"{}\",\n",
+        json_escape(&rep.string_source)
+    ));
+    out.push_str(&format!(
+        "  \"mapped_str_refs\": {},\n",
+        rep.mapped_str_refs
+    ));
+    out.push_str(&format!(
+        "  \"xor_data_strings\": {},\n",
+        rep.xor_data_strings
+    ));
     out.push_str("  \"functions\": [\n");
     for (i, f) in rep.functions.iter().enumerate() {
         let comma = if i + 1 < rep.functions.len() { "," } else { "" };
@@ -1169,8 +1285,15 @@ pub fn render_detect_json(rep: &DetectReport) -> String {
             .svcs
             .iter()
             .map(|(va, nr, nm)| {
-                let nr_s = if *nr == u32::MAX { "null".to_string() } else { nr.to_string() };
-                format!("{{\"va\":\"0x{:08x}\",\"nr\":{},\"name\":\"{}\"}}", va, nr_s, nm)
+                let nr_s = if *nr == u32::MAX {
+                    "null".to_string()
+                } else {
+                    nr.to_string()
+                };
+                format!(
+                    "{{\"va\":\"0x{:08x}\",\"nr\":{},\"name\":\"{}\"}}",
+                    va, nr_s, nm
+                )
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -1208,14 +1331,15 @@ pub fn render_detect_json(rep: &DetectReport) -> String {
     out
 }
 
-pub fn run_detect_scan(
+pub fn run_detect_scan_ext(
     elf: &Elf64,
     file_name: &str,
     opts: &DetectOptions,
     out_md: Option<&str>,
     out_ida: Option<&str>,
+    out_ghidra: Option<&str>,
     out_json: Option<&str>,
-) {
+) -> Result<(), String> {
     let rep = scan_detection_functions(elf, file_name, opts);
     println!(
         "[detect-scan] {}: FDEs={} matched={} SVCs={} str_src={} (mapped={} xor_data={})",
@@ -1231,25 +1355,23 @@ pub fn run_detect_scan(
         println!("  - {}: {}", cat, cnt);
     }
 
-    let write_file_helper = |path: &str, content: &str| {
-        if let Some(parent) = Path::new(path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(path, content.as_bytes()).expect("failed to write detect-scan output");
-    };
-
     if let Some(p) = out_md {
-        write_file_helper(p, &render_detect_markdown(&rep));
+        crate::cli::atomic_write_bytes(Path::new(p), render_detect_markdown(&rep).as_bytes())?;
         println!("[+] Wrote markdown report -> {}", p);
     }
     if let Some(p) = out_ida {
-        write_file_helper(p, &render_detect_ida_py(&rep));
+        crate::cli::atomic_write_bytes(Path::new(p), render_detect_ida_py(&rep).as_bytes())?;
         println!("[+] Wrote IDA 9.x script -> {}", p);
     }
+    if let Some(p) = out_ghidra {
+        crate::cli::atomic_write_bytes(Path::new(p), render_detect_ghidra_py(&rep).as_bytes())?;
+        println!("[+] Wrote Ghidra script -> {}", p);
+    }
     if let Some(p) = out_json {
-        write_file_helper(p, &render_detect_json(&rep));
+        crate::cli::atomic_write_bytes(Path::new(p), render_detect_json(&rep).as_bytes())?;
         println!("[+] Wrote JSON dump -> {}", p);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1288,7 +1410,13 @@ mod tests {
             "tss_sdk_ioctl"
         );
         assert_eq!(
-            suggest_func_name(0x2bed4, "", &[CAT_CHEAT], &m, &[(0x2bed4, 94, "exit_group")]),
+            suggest_func_name(
+                0x2bed4,
+                "",
+                &[CAT_CHEAT],
+                &m,
+                &[(0x2bed4, 94, "exit_group")]
+            ),
             "kill_exit_group_2bed4"
         );
     }

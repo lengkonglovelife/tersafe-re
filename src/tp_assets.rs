@@ -113,8 +113,10 @@ pub fn parse_tpinfo_tsd(data: &[u8]) -> Result<(u32, Vec<(u32, String)>), String
     Ok((ver, entries))
 }
 
+pub type TscEntry = (u32, u32, u32);
+
 /// Parse `__tpinfo.tsc` (`\x00\x7fT\x7fS\x7fC\x00` + u32 count + `count * 12B` `(xored_id, len, crc32)`).
-pub fn parse_tpinfo_tsc(data: &[u8]) -> Result<(u32, Vec<(u32, u32, u32)>), String> {
+pub fn parse_tpinfo_tsc(data: &[u8]) -> Result<(u32, Vec<TscEntry>), String> {
     if data.len() < 12 || data[..8] != MAGIC_TSC {
         return Err("invalid __tpinfo.tsc magic".into());
     }
@@ -192,7 +194,72 @@ pub fn parse_tpinfo_tsa(data: &[u8], apk_dir: Option<&Path>) -> Result<Vec<(u32,
 }
 
 /// Analyze an APK root or `assets/` directory containing Tencent TP/ACE files.
-pub fn analyze_tp_assets_dir(target: &Path, apk_dir_opt: Option<&Path>) -> Result<TpAssetsReport, String> {
+pub fn analyze_tp_assets_dir(
+    target: &Path,
+    apk_dir_opt: Option<&Path>,
+) -> Result<TpAssetsReport, String> {
+    if crate::zip::is_zip_or_apk_file(target) {
+        let mut za = crate::zip::ZipArchive::open(target)?;
+        let mut rep = TpAssetsReport {
+            dir: target.to_string_lossy().into_owned(),
+            game_id: None,
+            protected_sos: Vec::new(),
+            tp_token: None,
+            tpcf_header_hex: None,
+            tsd_version: None,
+            tsd_entries: Vec::new(),
+            tsd_sig_hex: None,
+            tsc_count: None,
+            tsc_entries: Vec::new(),
+            tsc_sig_hex: None,
+            tsa_entries: Vec::new(),
+        };
+        if let Ok(b) = za.read_entry("assets/tpginf.dat", 4 * 1024 * 1024) {
+            if let Ok(gid) = parse_tpginf_dat(&b) {
+                rep.game_id = Some(gid);
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpsinfo.t.p.sin", 4 * 1024 * 1024) {
+            if let Ok(list) = parse_tpsinfo_sin(&b) {
+                rep.protected_sos = list;
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tp", 1024 * 1024) {
+            if b.len() >= 12 && b[..8] == [0x3C, 0x2D, 0x03, 0xE0, 0xA4, 0xFC, 0x20, 0x00] {
+                rep.tp_token = Some(r_u32_be(&b, 8));
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpcfinfo.tsa", 1024 * 1024) {
+            if b.len() >= 16 {
+                rep.tpcf_header_hex = Some(hex_prefix(&b, 16));
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tsd", 16 * 1024 * 1024) {
+            if let Ok((ver, ents)) = parse_tpinfo_tsd(&b) {
+                rep.tsd_version = Some(ver);
+                rep.tsd_entries = ents;
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tsd.sig", 1024 * 1024) {
+            rep.tsd_sig_hex = Some(hex_prefix(&b, 24));
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tsc", 16 * 1024 * 1024) {
+            if let Ok((cnt, ents)) = parse_tpinfo_tsc(&b) {
+                rep.tsc_count = Some(cnt);
+                rep.tsc_entries = ents;
+            }
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tsc.sig", 1024 * 1024) {
+            rep.tsc_sig_hex = Some(hex_prefix(&b, 24));
+        }
+        if let Ok(b) = za.read_entry("assets/__tpinfo.tsa", 4 * 1024 * 1024) {
+            if let Ok(ents) = parse_tpinfo_tsa(&b, apk_dir_opt) {
+                rep.tsa_entries = ents;
+            }
+        }
+        return Ok(rep);
+    }
+
     let assets_dir: PathBuf = if target.is_file() {
         target.parent().unwrap_or(target).to_path_buf()
     } else if target.join("tpginf.dat").is_file() || target.join("__tpinfo.tsd").is_file() {
@@ -311,7 +378,10 @@ pub fn render_tp_assets_markdown(rep: &TpAssetsReport) -> String {
             rep.tsd_entries.len()
         ));
         if let Some(ref sig) = rep.tsd_sig_hex {
-            md.push_str(&format!("- 配套 `.tsd.sig` RSA-2048 签名前缀：`{} ...`\n\n", sig));
+            md.push_str(&format!(
+                "- 配套 `.tsd.sig` RSA-2048 签名前缀：`{} ...`\n\n",
+                sig
+            ));
         }
         md.push_str("| # | Path Hash ID | SHA-256 Hex Digest |\n|---:|---|---|\n");
         for (i, (id, sha)) in rep.tsd_entries.iter().take(40).enumerate() {
@@ -335,11 +405,22 @@ pub fn render_tp_assets_markdown(rep: &TpAssetsReport) -> String {
             rep.tsc_entries.len()
         ));
         if let Some(ref sig) = rep.tsc_sig_hex {
-            md.push_str(&format!("- 配套 `.tsc.sig` RSA-2048 签名前缀：`{} ...`\n\n", sig));
+            md.push_str(&format!(
+                "- 配套 `.tsc.sig` RSA-2048 签名前缀：`{} ...`\n\n",
+                sig
+            ));
         }
-        md.push_str("| # | XORed Entry Key | Size / Span | Expected CRC32 |\n|---:|---|---:|---|\n");
+        md.push_str(
+            "| # | XORed Entry Key | Size / Span | Expected CRC32 |\n|---:|---|---:|---|\n",
+        );
         for (i, (k, sz, crc)) in rep.tsc_entries.iter().take(30).enumerate() {
-            md.push_str(&format!("| {} | `0x{:08x}` | {} | `0x{:08x}` |\n", i + 1, k, sz, crc));
+            md.push_str(&format!(
+                "| {} | `0x{:08x}` | {} | `0x{:08x}` |\n",
+                i + 1,
+                k,
+                sz,
+                crc
+            ));
         }
         if rep.tsc_entries.len() > 30 {
             md.push_str(&format!(
@@ -363,12 +444,45 @@ pub fn render_tp_assets_markdown(rep: &TpAssetsReport) -> String {
     md
 }
 
-pub fn run_tp_assets(target: &str, apk_dir: Option<&str>, out_file: Option<&str>) {
-    let rep = analyze_tp_assets_dir(Path::new(target), apk_dir.map(Path::new)).unwrap_or_else(|e| {
-        eprintln!("tp-assets error: {}", e);
-        std::process::exit(1);
-    });
+pub fn render_tp_assets_json(rep: &TpAssetsReport) -> String {
+    let gid = rep
+        .game_id
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "null".into());
+    let tok = rep
+        .tp_token
+        .map(|t| format!("\"0x{:08x}\"", t))
+        .unwrap_or_else(|| "null".into());
+    let sos = rep
+        .protected_sos
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\n  \"dir\": \"{}\",\n  \"game_id\": {},\n  \"tp_token\": {},\n  \"protected_sos\": [{}],\n  \"tsd_entries_count\": {},\n  \"tsc_entries_count\": {},\n  \"tsa_entries_count\": {}\n}}\n",
+        rep.dir.replace('\\', "\\\\").replace('"', "\\\""),
+        gid,
+        tok,
+        sos,
+        rep.tsd_entries.len(),
+        rep.tsc_entries.len(),
+        rep.tsa_entries.len()
+    )
+}
+
+pub fn run_tp_assets_ext(
+    target: &str,
+    apk_dir: Option<&str>,
+    out_file: Option<&str>,
+    out_json: Option<&str>,
+) -> Result<(), String> {
+    let rep = analyze_tp_assets_dir(Path::new(target), apk_dir.map(Path::new))?;
     let md = render_tp_assets_markdown(&rep);
+    if let Some(jp) = out_json {
+        crate::cli::atomic_write_bytes(Path::new(jp), render_tp_assets_json(&rep).as_bytes())?;
+        println!("[tp-assets] Wrote JSON -> {}", jp);
+    }
     let summary = format!(
         "[tp-assets] game_id={:?} protected_sos={:?} tsd_entries={} tsc_entries={} -> {}",
         rep.game_id,
@@ -377,7 +491,7 @@ pub fn run_tp_assets(target: &str, apk_dir: Option<&str>, out_file: Option<&str>
         rep.tsc_entries.len(),
         out_file.unwrap_or("stdout")
     );
-    crate::write_out(out_file, &md, &summary);
+    crate::cli::write_out_checked(out_file, &md, &summary)
 }
 
 #[cfg(test)]

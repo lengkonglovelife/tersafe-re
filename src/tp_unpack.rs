@@ -5,7 +5,7 @@
 //! Zero external crates (`std` only), streaming `Seek + Read + Write` support for multi-hundred-MB
 //! binaries (`libUE4.so` 542 MB) and multi-GB OBB containers (`main.obb.png` 1.39 GB).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ const TAG_ENC12IAI: &[u8; 16] = b"BBMG311ENC12IAI\0";
 const TAG_OAE920: &[u8; 16] = b"OAE920BBZR0K91FU";
 
 const TP_AES_CBC_IV: [u8; 16] = [
-    0x07, 0xa9, 0xf1, 0x85, 0xf4, 0x78, 0x6e, 0x15, 0x5f, 0xb0, 0xf7, 0x46, 0xb3, 0xa6, 0x9c, 0x82,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
 ];
 
 const ARM64_RET_LE: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6]; // RET (0xd65f03c0)
@@ -142,16 +142,16 @@ impl PureAes {
 
     pub fn decrypt_block(&self, blk: &[u8; 16]) -> [u8; 16] {
         let mut s = *blk;
-        for i in 0..16 {
-            s[i] ^= self.rk[self.nr][i];
+        for (b, &rk_b) in s.iter_mut().zip(self.rk[self.nr].iter()) {
+            *b ^= rk_b;
         }
         for round in (1..self.nr).rev() {
             Self::inv_shift_rows(&mut s);
             for b in &mut s {
                 *b = AES_INV_SBOX[*b as usize];
             }
-            for i in 0..16 {
-                s[i] ^= self.rk[round][i];
+            for (b, &rk_b) in s.iter_mut().zip(self.rk[round].iter()) {
+                *b ^= rk_b;
             }
             Self::inv_mix_columns(&mut s);
         }
@@ -159,8 +159,8 @@ impl PureAes {
         for b in &mut s {
             *b = AES_INV_SBOX[*b as usize];
         }
-        for i in 0..16 {
-            s[i] ^= self.rk[0][i];
+        for (b, &rk_b) in s.iter_mut().zip(self.rk[0].iter()) {
+            *b ^= rk_b;
         }
         s
     }
@@ -221,7 +221,14 @@ fn r_u32(b: &[u8], off: usize) -> u32 {
 #[inline]
 fn r_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
-        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
     ])
 }
 
@@ -241,7 +248,7 @@ fn decode_base64_std(input: &[u8]) -> Option<Vec<u8>> {
         .copied()
         .filter(|&c| !c.is_ascii_whitespace())
         .collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
@@ -267,6 +274,7 @@ struct LoadSeg {
     vaddr: u64,
     offset: u64,
     filesz: u64,
+    flags: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -315,7 +323,10 @@ impl ParsedTpMeta {
     }
 }
 
-fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<ParsedTpMeta>, String> {
+fn probe_tp_metadata<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+) -> Result<Option<ParsedTpMeta>, String> {
     if file_len < 0x100 {
         return Ok(None);
     }
@@ -336,7 +347,8 @@ fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<
     if e_phentsize < 56 || e_phnum == 0 || e_phoff + e_phentsize * e_phnum > file_len {
         return Ok(None);
     }
-    r.seek(SeekFrom::Start(e_phoff)).map_err(|e| e.to_string())?;
+    r.seek(SeekFrom::Start(e_phoff))
+        .map_err(|e| e.to_string())?;
     let mut ph_buf = vec![0u8; (e_phentsize * e_phnum) as usize];
     r.read_exact(&mut ph_buf).map_err(|e| e.to_string())?;
 
@@ -346,6 +358,7 @@ fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<
     for i in 0..e_phnum as usize {
         let base = i * (e_phentsize as usize);
         let p_type = r_u32(&ph_buf, base);
+        let p_flags = r_u32(&ph_buf, base + 4);
         let p_offset = r_u64(&ph_buf, base + 8);
         let p_vaddr = r_u64(&ph_buf, base + 16);
         let p_filesz = r_u64(&ph_buf, base + 32);
@@ -354,6 +367,7 @@ fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<
                 vaddr: p_vaddr,
                 offset: p_offset,
                 filesz: p_filesz,
+                flags: p_flags,
             });
         } else if p_type == 2 && p_filesz > 0 && p_offset + p_filesz <= file_len {
             dyn_off = p_offset;
@@ -364,7 +378,8 @@ fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<
         return Ok(None);
     }
 
-    r.seek(SeekFrom::Start(dyn_off)).map_err(|e| e.to_string())?;
+    r.seek(SeekFrom::Start(dyn_off))
+        .map_err(|e| e.to_string())?;
     let mut dyn_buf = vec![0u8; dyn_sz.min(0x10000) as usize];
     r.read_exact(&mut dyn_buf).map_err(|e| e.to_string())?;
     let mut dt_init_va = 0u64;
@@ -401,10 +416,18 @@ fn probe_tp_metadata<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Option<
         }
     }
 
-    let (stub_va, stub_po, stub_buf) = match found_stub {
+    let (raw_stub_va, stub_po, stub_buf) = match found_stub {
         Some(x) => x,
         None => return Ok(None),
     };
+    // TP maps multiple PT_LOAD segments (RX code + RW data) onto the same parasitic `stub_po` file offset;
+    // prefer the lowest executable (`PF_X`) `vaddr` sharing `stub_po` so `stub_va` reflects the RX entry segment.
+    let stub_va = loads
+        .iter()
+        .filter(|s| s.offset == stub_po && (s.flags & 1) != 0)
+        .map(|s| s.vaddr)
+        .min()
+        .unwrap_or(raw_stub_va);
 
     Ok(Some(ParsedTpMeta {
         loads,
@@ -468,7 +491,11 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
     let mut key_seed = seed_opt.unwrap_or(0);
     let mut xor_key = if key_seed != 0 {
         let k = ((key_seed >> 16) & 0xff) as u8;
-        if k == 0 { 0x87 } else { k }
+        if k == 0 {
+            0x87
+        } else {
+            k
+        }
     } else {
         0
     };
@@ -490,7 +517,8 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
             .va_to_off(rodata_rva as u64)
             .unwrap_or(rodata_off_field);
 
-        if (rodata_flags & 2) != 0 && rodata_size > 0 && sec_off + (rodata_size as u64) <= file_len {
+        if (rodata_flags & 2) != 0 && rodata_size > 0 && sec_off + (rodata_size as u64) <= file_len
+        {
             // Fallback mode frequency inference if seed was missing
             if xor_key == 0 {
                 let sample_off = if rodata_size >= 0x10_0000 {
@@ -499,9 +527,11 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                 } else {
                     sec_off
                 };
-                let sample_len = ((sec_off + rodata_size as u64).saturating_sub(sample_off)).min(65536) as usize;
+                let sample_len =
+                    ((sec_off + rodata_size as u64).saturating_sub(sample_off)).min(65536) as usize;
                 let mut sbuf = vec![0u8; sample_len];
-                f.seek(SeekFrom::Start(sample_off)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(sample_off))
+                    .map_err(|e| e.to_string())?;
                 f.read_exact(&mut sbuf).map_err(|e| e.to_string())?;
                 let mut hist = [0usize; 256];
                 for &b in &sbuf {
@@ -519,12 +549,14 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
             if (rodata_size as usize) < 0x10_0000 {
                 // < 1 MB: entire `.rodata` is single-byte XORed
                 let mut buf = vec![0u8; rodata_size as usize];
-                f.seek(SeekFrom::Start(sec_off)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(sec_off))
+                    .map_err(|e| e.to_string())?;
                 f.read_exact(&mut buf).map_err(|e| e.to_string())?;
                 for b in &mut buf {
                     *b ^= xor_key;
                 }
-                f.seek(SeekFrom::Start(sec_off)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(sec_off))
+                    .map_err(|e| e.to_string())?;
                 f.write_all(&buf).map_err(|e| e.to_string())?;
             } else if rodata_mode == 2 {
                 // >= 1 MB & mode == 2 (`sub_119CC4` -> `sub_118408`):
@@ -538,7 +570,8 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
 
                 if key_seed != 0 && aes_start + 0x4000 <= sec_end {
                     let mut aes_region = vec![0u8; 0x4000];
-                    f.seek(SeekFrom::Start(aes_start)).map_err(|e| e.to_string())?;
+                    f.seek(SeekFrom::Start(aes_start))
+                        .map_err(|e| e.to_string())?;
                     f.read_exact(&mut aes_region).map_err(|e| e.to_string())?;
 
                     let k_lo_str = format!("{:08x}{:08x}", key_seed, key_seed);
@@ -554,16 +587,18 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                     let mut test_hi = aes_region[..2048].to_vec();
                     aes_lo.decrypt_cbc(&mut test_lo, &TP_AES_CBC_IV);
                     aes_hi.decrypt_cbc(&mut test_hi, &TP_AES_CBC_IV);
-                    let chosen = if score_plaintext_quality(&test_hi) > score_plaintext_quality(&test_lo) {
-                        &aes_hi
-                    } else {
-                        &aes_lo
-                    };
+                    let chosen =
+                        if score_plaintext_quality(&test_hi) > score_plaintext_quality(&test_lo) {
+                            &aes_hi
+                        } else {
+                            &aes_lo
+                        };
 
                     for blk2k in aes_region.chunks_exact_mut(2048) {
                         chosen.decrypt_cbc(blk2k, &TP_AES_CBC_IV);
                     }
-                    f.seek(SeekFrom::Start(aes_start)).map_err(|e| e.to_string())?;
+                    f.seek(SeekFrom::Start(aes_start))
+                        .map_err(|e| e.to_string())?;
                     f.write_all(&aes_region).map_err(|e| e.to_string())?;
                     rodata_aes16k_decrypted = true;
                 }
@@ -574,7 +609,8 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                 while cur < sec_end {
                     let n = ((sec_end - cur).min(chunk_buf.len() as u64)) as usize;
                     f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                    f.read_exact(&mut chunk_buf[..n]).map_err(|e| e.to_string())?;
+                    f.read_exact(&mut chunk_buf[..n])
+                        .map_err(|e| e.to_string())?;
                     for b in &mut chunk_buf[..n] {
                         *b ^= xor_key;
                     }
@@ -618,11 +654,13 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                 && symtab_off + (sym_bytes_len as u64) <= file_len
             {
                 let mut rela_buf = vec![0u8; rela_bytes_len];
-                f.seek(SeekFrom::Start(jmprel_off)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(jmprel_off))
+                    .map_err(|e| e.to_string())?;
                 f.read_exact(&mut rela_buf).map_err(|e| e.to_string())?;
 
                 let mut sym_buf = vec![0u8; sym_bytes_len];
-                f.seek(SeekFrom::Start(symtab_off)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(symtab_off))
+                    .map_err(|e| e.to_string())?;
                 f.read_exact(&mut sym_buf).map_err(|e| e.to_string())?;
 
                 // Selected items: (rela_file_off, got_file_off, info_addend_16B, got_u64_8B)
@@ -646,7 +684,8 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                     if let Some(got_off) = meta.va_to_off(r_offset) {
                         if got_off + 8 <= file_len {
                             let mut got8 = [0u8; 8];
-                            f.seek(SeekFrom::Start(got_off)).map_err(|e| e.to_string())?;
+                            f.seek(SeekFrom::Start(got_off))
+                                .map_err(|e| e.to_string())?;
                             f.read_exact(&mut got8).map_err(|e| e.to_string())?;
                             let mut ia16 = [0u8; 16];
                             ia16.copy_from_slice(&rela_buf[rb + 8..rb + 24]);
@@ -713,11 +752,16 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
         f.write_all(&dyn_buf).map_err(|e| e.to_string())?;
     }
 
-    // Neutralize parasitic DT_INIT entry into an immediate `RET` instruction (`0xd65f03c0`)
-    if meta.dt_init_va >= meta.stub_va {
+    // Neutralize parasitic DT_INIT entry into an immediate `RET` instruction (`0xd65f03c0`).
+    // Match by file-offset containment inside `[stub_po .. stub_po + stub_buf.len()]` as well as VA
+    // so overlapping multi-PT_LOAD parasitic mappings never miss `DT_INIT`.
+    if meta.dt_init_va != 0 {
         if let Some(init_off) = meta.va_to_off(meta.dt_init_va) {
-            if init_off + 4 <= file_len {
-                f.seek(SeekFrom::Start(init_off)).map_err(|e| e.to_string())?;
+            let in_stub_foff = init_off >= meta.stub_po
+                && init_off + 4 <= meta.stub_po + (meta.stub_buf.len() as u64);
+            if (in_stub_foff || meta.dt_init_va >= meta.stub_va) && init_off + 4 <= file_len {
+                f.seek(SeekFrom::Start(init_off))
+                    .map_err(|e| e.to_string())?;
                 f.write_all(&ARM64_RET_LE).map_err(|e| e.to_string())?;
             }
         }
@@ -733,11 +777,14 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
             let patch_off2 = r_u32(&meta.stub_buf, 0x4060 + 52) as u64;
             let patch_len2 = (r_u32(&meta.stub_buf, 0x4060 + 312) as usize).min(256);
             if patch_off1 + 2 <= file_len {
-                f.seek(SeekFrom::Start(patch_off1)).map_err(|e| e.to_string())?;
-                f.write_all(&orig_u16.to_le_bytes()).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(patch_off1))
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&orig_u16.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
             }
             if patch_len2 > 0 && patch_off2 + (patch_len2 as u64) <= file_len {
-                f.seek(SeekFrom::Start(patch_off2)).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(patch_off2))
+                    .map_err(|e| e.to_string())?;
                 f.write_all(&meta.stub_buf[0x4060 + 56..0x4060 + 56 + patch_len2])
                     .map_err(|e| e.to_string())?;
             }
@@ -781,7 +828,8 @@ pub fn unpack_tp_elf_file(
     src_path: &Path,
     dst_path: Option<&Path>,
 ) -> Result<Option<TpUnpackSummary>, String> {
-    let mut src = File::open(src_path).map_err(|e| format!("open {}: {}", src_path.display(), e))?;
+    let mut src =
+        File::open(src_path).map_err(|e| format!("open {}: {}", src_path.display(), e))?;
     let file_len = src.metadata().map_err(|e| e.to_string())?.len();
     let file_name = src_path
         .file_name()
@@ -794,35 +842,33 @@ pub fn unpack_tp_elf_file(
     };
 
     if let Some(out_p) = dst_path {
-        if let Some(parent) = out_p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        // Stream copy src -> out_p in 8 MB chunks
-        src.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        let mut out_f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(out_p)
-            .map_err(|e| format!("create {}: {}", out_p.display(), e))?;
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
-        loop {
-            let n = src.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
+        let mut out_summary: Option<TpUnpackSummary> = None;
+        crate::cli::atomic_write_with(out_p, |out_f| {
+            src.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8 * 1024 * 1024];
+            loop {
+                let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out_f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             }
-            out_f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        }
-        let mut sum = apply_tp_unpack_stream(&mut out_f, file_len, &file_name, &meta)?;
-        sum.output_path = Some(out_p.to_string_lossy().into_owned());
-        Ok(Some(sum))
+            let mut sum = apply_tp_unpack_stream(out_f, file_len, &file_name, &meta)?;
+            sum.output_path = Some(out_p.to_string_lossy().into_owned());
+            out_summary = Some(sum);
+            Ok(())
+        })?;
+        Ok(out_summary)
     } else {
         // Metadata-only dry-run audit without copying 542 MB when output is omitted
         let seed = derive_tp_key_seed(&meta.stub_buf).unwrap_or(0);
         let xk = if seed != 0 {
             let k = ((seed >> 16) & 0xff) as u8;
-            if k == 0 { 0x87 } else { k }
+            if k == 0 {
+                0x87
+            } else {
+                k
+            }
         } else {
             0
         };
@@ -929,7 +975,8 @@ pub fn audit_obb_ue4_paks(
             break;
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| "ZIP EOCD (PK\\x05\\x06) not found in OBB container".to_string())?;
+    let eocd =
+        eocd_pos.ok_or_else(|| "ZIP EOCD (PK\\x05\\x06) not found in OBB container".to_string())?;
     let cd_cnt = r_u16(&tail, eocd + 10) as usize;
     let cd_sz = r_u32(&tail, eocd + 12) as usize;
     let cd_off = r_u32(&tail, eocd + 16) as u64;
@@ -1098,10 +1145,13 @@ pub fn render_tp_unpack_report(
     let mut md = String::new();
     md.push_str("# TP 寄生壳 (`__tpsinfo`) 纯静态离线脱壳与 UE4 `.pak` v11 容器静态审计报告\n\n");
     md.push_str("## 一、TP 寄生段 (`#U#I#N#F#P#A#F#` / `BBMG311*`) 纯静态脱壳总览\n\n");
-    md.push_str(&format!("- 成功识别并离线静态还原受保护 ELF 数：**{}**\n", unpacked.len()));
+    md.push_str(&format!(
+        "- 成功识别并离线静态还原受保护 ELF 数：**{}**\n",
+        unpacked.len()
+    ));
     md.push_str("- 纯静态还原流水线：\n");
     md.push_str("  1. **`e_ident` 头部修复**：恢复被抹零的 `EI_CLASS=ELFCLASS64(2)`、`EI_DATA=ELFDATA2LSB(1)`、`EI_VERSION=1`；\n");
-    md.push_str("  2. **`0x20240829` 自包含密钥块提取**：从 `stub_po + 0x37b8` Base64 解码并异或 `0x49`，提取 32-bit 密钥种子 `seed`（派生单字节 `xor_key = (seed >> 16) & 0xFF` 及大段 `.rodata` 前 `16 KB` `AES-128-CBC` 密钥 `snprintf(\"%08x%08x\", seed, seed)`，`IV = 07a9f185f4786e155fb0f746b3a69c82`）；\n");
+    md.push_str("  2. **`0x20240829` 自包含密钥块提取**：从 `stub_po + 0x37b8` Base64 解码并异或 `0x49`，提取 32-bit 密钥种子 `seed`（派生单字节 `xor_key = (seed >> 16) & 0xFF` 及大段 `.rodata` 前 `16 KB` `AES-128-CBC` 密钥 `snprintf(\"%08x%08x\", seed, seed)`，`IV = 02030405060708090a0b0c0d0e0f1011`）；\n");
     md.push_str("  3. **`.rodata` 分级静态解密**：`< 1 MB` 全段 XOR 解密；`>= 1 MB && mode == 2`（如 `libUE4.so` `39.68 MB`）跳过页对齐头后先对 `8 x 2048 B` (`16 KB`) 执行 `AES-128-CBC` 解密，再流式 XOR 解密剩余全部字节；\n");
     md.push_str("  4. **`BBMG311DIS12IMP` 错位导入重定位归位**：按排除表过滤后筛选 `SHN_UNDEF` 外部符号对应的 `.rela.plt` (`r_info` + `r_addend`) 与 `.got.plt` 槽位，执行循环右移 1 位精确归位；\n");
     md.push_str("  5. **`BBMG311ENC12IAI` 构造器恢复与寄生 `DT_INIT` 中和**：恢复 `PT_DYNAMIC` 原生 `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` 并向寄生 `DT_INIT` 入口写入 `RET` (`0xd65f03c0`)。\n\n");
@@ -1138,7 +1188,9 @@ pub fn render_tp_unpack_report(
     }
 
     if let Some(obb) = obb_opt {
-        md.push_str("\n---\n\n## 二、`assets/main.obb.png` UE4 `.pak` v11 容器纯静态密码学审计\n\n");
+        md.push_str(
+            "\n---\n\n## 二、`assets/main.obb.png` UE4 `.pak` v11 容器纯静态密码学审计\n\n",
+        );
         md.push_str(&format!("- 容器路径：`{}`\n", obb.obb_path));
         md.push_str(&format!(
             "- 容器体积：**{} B** (**{:.2} GB**)，PKZIP Central Directory 总条目：**{}**（`STORED` 零压缩直映射条目：**{}**）\n",
@@ -1193,13 +1245,16 @@ pub fn run_tp_unpack_cli(
     aes_key_hex: Option<&str>,
     skip_large_mb: Option<u64>,
     report_out: Option<&str>,
-) {
+) -> Result<(), String> {
     let target_p = Path::new(target);
+    if !target_p.exists() {
+        return Err(format!("target path '{}' does not exist", target));
+    }
     let out_p = Path::new(out_dir);
-    let _ = fs::create_dir_all(out_p);
+    crate::cli::ensure_dir_writable(out_p)?;
 
     let aes_key_32 = match aes_key_hex {
-        Some(h) => Some(parse_hex_32(h).expect("invalid --aes-key")),
+        Some(h) => Some(parse_hex_32(h)?),
         None => None,
     };
 
@@ -1210,6 +1265,52 @@ pub fn run_tp_unpack_cli(
     if target_p.is_file() {
         if target_p.to_string_lossy().ends_with(".so") {
             candidates.push(target_p.to_path_buf());
+        } else if crate::zip::is_zip_or_apk_file(target_p) {
+            // Direct `.apk` / `.xapk` archive support: stream-unpack `lib/arm64-v8a/*.so` entries
+            let mut za = crate::zip::ZipArchive::open(target_p)?;
+            let so_indices: Vec<(usize, String, u64)> = za
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    (e.name.starts_with("lib/arm64-v8a/") || !e.name.contains('/'))
+                        && e.name.ends_with(".so")
+                })
+                .map(|(idx, e)| (idx, e.name.clone(), e.uncomp_size))
+                .collect();
+            let mut unpacked_from_apk = Vec::new();
+            for (eidx, ename, usz) in so_indices {
+                let sz_mb = usz / (1024 * 1024);
+                if skip_large_mb.map(|lim| sz_mb > lim).unwrap_or(false) {
+                    continue;
+                }
+                let max_b = usize::try_from(usz.saturating_add(1024)).unwrap_or(256 * 1024 * 1024);
+                let Ok(mut raw) = za.read_entry_by_index(eidx, max_b) else {
+                    continue;
+                };
+                let base_nm = ename.rsplit('/').next().unwrap_or(&ename).to_string();
+                let stem = base_nm.trim_end_matches(".so");
+                if let Some(mut sum) = try_tp_unpack_in_memory(&mut raw, &base_nm) {
+                    let dst = out_p.join(format!("{}_unpacked.so", stem));
+                    crate::cli::atomic_write_bytes(&dst, &raw)?;
+                    sum.output_path = Some(dst.to_string_lossy().into_owned());
+                    println!(
+                        "[tp-unpack] {} (from APK) -> seed=0x{:08x} xor=0x{:02x} out={}",
+                        base_nm,
+                        sum.key_seed,
+                        sum.xor_key,
+                        dst.display()
+                    );
+                    unpacked_from_apk.push(sum);
+                }
+            }
+            let md = render_tp_unpack_report(&unpacked_from_apk, None);
+            let rep_path = report_out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| out_p.join("tp_unpack_and_pak_report.md"));
+            crate::cli::atomic_write_bytes(&rep_path, md.as_bytes())?;
+            println!("[tp-unpack] report written -> {}", rep_path.display());
+            return Ok(());
         } else {
             inferred_obb = Some(target_p.to_path_buf());
         }
@@ -1296,11 +1397,9 @@ pub fn run_tp_unpack_cli(
     let rep_path = report_out
         .map(PathBuf::from)
         .unwrap_or_else(|| out_p.join("tp_unpack_and_pak_report.md"));
-    if let Some(parent) = rep_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(&rep_path, md).expect("failed to write tp-unpack report");
+    crate::cli::atomic_write_bytes(&rep_path, md.as_bytes())?;
     println!("[tp-unpack] report written -> {}", rep_path.display());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1345,7 +1444,13 @@ mod tests {
         for b in &mut dec {
             *b ^= 0x49;
         }
-        assert_eq!(u32::from_be_bytes([dec[0], dec[1], dec[2], dec[3]]), 0x2024_0829);
-        assert_eq!(u32::from_be_bytes([dec[12], dec[13], dec[14], dec[15]]), 0x8b10_3fe1);
+        assert_eq!(
+            u32::from_be_bytes([dec[0], dec[1], dec[2], dec[3]]),
+            0x2024_0829
+        );
+        assert_eq!(
+            u32::from_be_bytes([dec[12], dec[13], dec[14], dec[15]]),
+            0x8b10_3fe1
+        );
     }
 }

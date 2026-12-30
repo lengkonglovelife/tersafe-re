@@ -35,7 +35,7 @@ pub fn lift_tprt_pfn_array(elf: &Elf64, tbl_va: u64) -> Vec<PfnSlotInfo> {
         .symbols
         .iter()
         .find(|s| s.name == "g_tprt_pfn_array" && s.size >= 8)
-        .map(|s| (s.size / 8) as usize)
+        .map(|s| ((s.size / 8) as usize).min(4096))
         .unwrap_or(49);
     let mut out = Vec::with_capacity(slot_count);
     for i in 0..slot_count {
@@ -256,7 +256,10 @@ fn is_float_op(w: u32) -> bool {
     (w & 0x5F20_0000) == 0x1E20_0000
 }
 
-pub fn lift_secsdk_mutivmp(elf: &Elf64, tbl_va: u64) -> (Vec<VmHandlerIr>, BTreeMap<&'static str, usize>) {
+pub fn lift_secsdk_mutivmp(
+    elf: &Elf64,
+    tbl_va: u64,
+) -> (Vec<VmHandlerIr>, BTreeMap<&'static str, usize>) {
     let mut cls_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let Some(text) = elf.section(".text") else {
         return (Vec::new(), cls_counts);
@@ -417,18 +420,17 @@ pub fn run_vm_lift(
     secsdk_tbl: u64,
     secsdk_dat: Option<&str>,
     out_file: Option<&str>,
-) {
+) -> Result<(), String> {
     if tprt_path.is_none() && secsdk_path.is_none() && secsdk_dat.is_none() {
-        eprintln!("vm-lift error: at least one of --tprt, --secsdk, or --secsdk-dat must be provided");
-        std::process::exit(1);
+        return Err("vm-lift requires at least one of --tprt, --secsdk, or --secsdk-dat".into());
     }
 
     let mut md = String::from("# ARM64 VM & Handler Semantic IR Lift Report (pure Rust)\n\n");
     let mut summary_parts = Vec::new();
 
     if let Some(tp) = tprt_path {
-        let data = std::fs::read(tp).expect("failed to read --tprt ELF");
-        let elf = Elf64::parse(data).expect("failed to parse --tprt ELF");
+        let data = std::fs::read(tp).map_err(|e| format!("failed to read '{}': {}", tp, e))?;
+        let elf = Elf64::parse(data).map_err(|e| format!("failed to parse '{}': {}", tp, e))?;
         let fname = Path::new(tp)
             .file_name()
             .map(|x| x.to_string_lossy().into_owned())
@@ -460,7 +462,11 @@ pub fn run_vm_lift(
             .map(|(k, v)| format!("'{}': {}", k, v))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("[tprt g_tprt_pfn_array {} slots] {{{}}}", pfn_slots.len(), pk_s);
+        println!(
+            "[tprt g_tprt_pfn_array {} slots] {{{}}}",
+            pfn_slots.len(),
+            pk_s
+        );
         summary_parts.push(format!("tprt={}/100+{}", lifted_cnt, pfn_slots.len()));
 
         md.push_str(&format!(
@@ -500,8 +506,8 @@ pub fn run_vm_lift(
     }
 
     if let Some(sp) = secsdk_path {
-        let data = std::fs::read(sp).expect("failed to read --secsdk ELF");
-        let elf = Elf64::parse(data).expect("failed to parse --secsdk ELF");
+        let data = std::fs::read(sp).map_err(|e| format!("failed to read '{}': {}", sp, e))?;
+        let elf = Elf64::parse(data).map_err(|e| format!("failed to parse '{}': {}", sp, e))?;
         let fname = Path::new(sp)
             .file_name()
             .map(|x| x.to_string_lossy().into_owned())
@@ -547,10 +553,7 @@ pub fn run_vm_lift(
     }
 
     if let Some(dp) = secsdk_dat {
-        let unpacked = crate::mutivmp_lift::unpack_mutivmp_dat(Path::new(dp)).unwrap_or_else(|e| {
-            eprintln!("vm-lift --secsdk-dat error: {}", e);
-            std::process::exit(1);
-        });
+        let unpacked = crate::mutivmp_lift::unpack_mutivmp_dat(Path::new(dp))?;
         println!(
             "[secsdk-dat {}] unpacked embedded DEX ({} B) + lifted {} virtualized methods to pseudo-C",
             unpacked.file_name,
@@ -579,5 +582,118 @@ pub fn run_vm_lift(
         summary_parts.join(", "),
         out_file.unwrap_or("stdout")
     );
-    crate::write_out(out_file, &md, &summary);
+    crate::cli::write_out_checked(out_file, &md, &summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::{Section, Symbol};
+
+    #[test]
+    fn test_lift_tprt_pfn_array_caps_huge_symbol_and_classifies_stubs() {
+        let mut buf = vec![0u8; 0x100];
+        // stub0 @ 0x1000: LDR X0, [X0] (0xF9400000); RET -> GETTER_STUB
+        buf[0..4].copy_from_slice(&0xF940_0000u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&RET.to_le_bytes());
+        // stub1 @ 0x1008: STR X1, [X0] (0xF9000001); RET -> SETTER_STUB
+        buf[8..12].copy_from_slice(&0xF900_0001u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&RET.to_le_bytes());
+        // table @ 0x1040 (file 0x40): [0x1000, 0x1008]
+        buf[0x40..0x48].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[0x48..0x50].copy_from_slice(&0x1008u64.to_le_bytes());
+
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 0x40,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".data".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1040,
+                    sh_offset: 0x40,
+                    sh_size: 0x40,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            vec![Symbol {
+                name: "g_tprt_pfn_array".into(),
+                value: 0x1040,
+                size: u64::MAX, // malformed huge symbol size must be capped to 4096
+                bind: 1,
+                sym_type: 1,
+                shndx: 2,
+                table: ".dynsym",
+            }],
+            Vec::new(),
+        );
+        let slots = lift_tprt_pfn_array(&elf, 0x1040);
+        assert_eq!(slots.len(), 4096);
+        assert_eq!(slots[0].kind, "GETTER_STUB");
+        assert_eq!(slots[1].kind, "SETTER_STUB");
+    }
+
+    #[test]
+    fn test_lift_secsdk_mutivmp_extracts_handler_ir() {
+        let mut buf = vec![0u8; 0x600];
+        // handler @ VA 0x1000 (file 0): ADD X0, X0, #1 (0x91000400); LDR X1, [X2] (0xF9400041); BR X3 (0xD61F0060)
+        buf[0..4].copy_from_slice(&0x9100_0400u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xF940_0041u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xD61F_0060u32.to_le_bytes());
+        // 256-entry i32 rel table @ VA 0x1100 (file 0x100): all pointing to 0x1000 (rel = -0x100)
+        for op in 0..256usize {
+            let rel = -0x100i32;
+            buf[0x100 + op * 4..0x104 + op * 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 0x100,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".rodata".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1100,
+                    sh_offset: 0x100,
+                    sh_size: 0x500,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (irs, cls) = lift_secsdk_mutivmp(&elf, 0x1100);
+        assert_eq!(irs.len(), 1);
+        assert_eq!(irs[0].opcodes.len(), 256);
+        assert!(irs[0].alu.contains(&"add"));
+        assert!(irs[0].mem.contains(&"ldr"));
+        assert!(!cls.is_empty());
+    }
+
+    #[test]
+    fn test_alu_and_mem_opcode_classifiers() {
+        assert!(is_load(0xF940_0000));
+        assert!(is_store(0xF900_0000));
+        assert_eq!(is_mul_div(0x9B02_7C20), Some("mul"));
+        assert_eq!(is_mul_div(0x9AC2_0820), Some("udiv"));
+        assert_eq!(is_bitwise_or_shift(0xCA02_0020), Some("eor"));
+        assert_eq!(is_add_sub(0xD100_0400), Some("sub"));
+    }
 }

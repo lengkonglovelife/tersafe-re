@@ -1,12 +1,12 @@
 [package]
 name = "tersafe-re"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
-description = "Pure-Rust zero-crate ARM64 ELF & QuickJS QJBC analyzer, ObjVM native ELF rebuilder, TP parasitic static unpacker, cross-block SCCP deobfuscator, security detection scanner & Unicorn FFI auto-recovery pipeline"
+rust-version = "1.87"
+description = "Pure-Rust zero-crate ARM64 ELF, raw shellcode & direct APK/AXML/DEX/QJBC analyzer, ObjVM native ELF rebuilder, TP parasitic static unpacker, cross-stack SCCP & MBA deobfuscator, IDA/Ghidra script emitter & parallel Unicorn FFI recovery pipeline"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/your-org/tersafe-re"
-keywords = ["arm64", "elf", "reverse-engineering", "devirtualization", "unicorn"]
+keywords = ["arm64", "elf", "apk", "reverse-engineering", "devirtualization"]
 categories = ["command-line-utilities", "development-tools::debugging"]
 
 [profile.release]

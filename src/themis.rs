@@ -172,7 +172,7 @@ pub fn decrypt_themis_strings(elf: &Elf64) -> BTreeMap<u64, ThemisDecryptedStrin
                     let mut dec = Vec::with_capacity(rel_nul);
                     let mut clean = true;
                     for (i, &b) in raw.iter().enumerate() {
-                        let c = ((b ^ ((i as u8) & 0xF) ^ 0x15).wrapping_sub(1)) & 0xFF;
+                        let c = (b ^ ((i as u8) & 0xF) ^ 0x15).wrapping_sub(1);
                         if !is_clean_themis_char(c) {
                             clean = false;
                             break;
@@ -307,11 +307,18 @@ pub fn find_embedded_dex_payloads(elf: &Elf64) -> Vec<EmbeddedDexInfo> {
     let d = &elf.data;
     let mut pos = 0usize;
     while pos + 0x70 <= d.len() {
-        if &d[pos..pos + 4] == b"dex\n" && d[pos + 7] == 0 && d[pos + 4..pos + 7].iter().all(|b| b.is_ascii_digit()) {
+        if &d[pos..pos + 4] == b"dex\n"
+            && d[pos + 7] == 0
+            && d[pos + 4..pos + 7].iter().all(|b| b.is_ascii_digit())
+        {
             let file_sz = r_u32(d, pos + 32) as usize;
             let hdr_sz = r_u32(d, pos + 36) as usize;
             let endian = r_u32(d, pos + 40);
-            if hdr_sz == 0x70 && endian == 0x1234_5678 && file_sz >= 0x70 && pos + file_sz <= d.len() {
+            if hdr_sz == 0x70
+                && endian == 0x1234_5678
+                && file_sz >= 0x70
+                && pos + file_sz <= d.len()
+            {
                 let dex = &d[pos..pos + file_sz];
                 let str_cnt = r_u32(dex, 56) as usize;
                 let str_off = r_u32(dex, 60) as usize;
@@ -384,7 +391,9 @@ pub fn format_themis_report(
             md.push('\n');
         }
     }
-    md.push_str("## 二、静态解密字符串清单\n\n| # | VA | 算法类型 | 解密明文 |\n|---:|---|---|---|\n");
+    md.push_str(
+        "## 二、静态解密字符串清单\n\n| # | VA | 算法类型 | 解密明文 |\n|---:|---|---|---|\n",
+    );
     for (i, item) in strs.values().enumerate() {
         let esc = item.text.replace('|', "\\|").replace('`', "'");
         md.push_str(&format!(
@@ -398,7 +407,11 @@ pub fn format_themis_report(
     md
 }
 
-pub fn run_themis_strings(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
+pub fn run_themis_strings(
+    elf: &Elf64,
+    elf_name: &str,
+    out_file: Option<&str>,
+) -> Result<(), String> {
     let strs = decrypt_themis_strings(elf);
     let dexes = find_embedded_dex_payloads(elf);
     let rep = format_themis_report(elf_name, &strs, &dexes);
@@ -408,5 +421,115 @@ pub fn run_themis_strings(elf: &Elf64, elf_name: &str, out_file: Option<&str>) {
         dexes.len(),
         out_file.unwrap_or("stdout")
     );
-    crate::write_out(out_file, &rep, &summary);
+    crate::cli::write_out_checked(out_file, &rep, &summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    fn encode_themis_rev_xor15(plain: &str) -> Vec<u8> {
+        let mut rev: Vec<u8> = plain.as_bytes().to_vec();
+        rev.reverse();
+        let mut out = Vec::with_capacity(rev.len() + 1);
+        for (i, &c) in rev.iter().enumerate() {
+            out.push(c.wrapping_add(1) ^ ((i as u8) & 0xF) ^ 0x15);
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn test_decrypt_themis_strings_reversed_pool_with_anchors() {
+        let mut ro = Vec::new();
+        ro.extend_from_slice(&encode_themis_rev_xor15("/proc/self/maps"));
+        let off2 = ro.len() as u64;
+        ro.extend_from_slice(&encode_themis_rev_xor15("AndroidKeyStore"));
+        let off3 = ro.len() as u64;
+        ro.extend_from_slice(&encode_themis_rev_xor15("frida_gum_js"));
+        let ro_sz = ro.len() as u64;
+
+        let elf = Elf64::synthetic_for_test(
+            ro,
+            vec![Section {
+                name: ".rodata".into(),
+                sh_type: 1,
+                sh_addr: 0x10000,
+                sh_offset: 0,
+                sh_size: ro_sz,
+                sh_link: 0,
+                sh_entsize: 0,
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        let got = decrypt_themis_strings(&elf);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[&0x10000].text, "/proc/self/maps");
+        assert_eq!(got[&(0x10000 + off2)].text, "AndroidKeyStore");
+        assert_eq!(got[&(0x10000 + off3)].text, "frida_gum_js");
+    }
+
+    #[test]
+    fn test_themis_packer_inline_add50_xorlen_probe() {
+        let plain = b"System Error: hook";
+        let ln = plain.len();
+        let mut buf = vec![0u8; 64];
+        // .text @ 0..16 (VA 0x1000): ADR X0, +0x10 (0x10000080 -> VA 0x1010); RET
+        buf[0..4].copy_from_slice(&0x1000_0080u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // inline encrypted blob @ file 0x10 (VA 0x1010)
+        for (i, &c) in plain.iter().enumerate() {
+            buf[0x10 + i] = (c ^ (ln as u8)).wrapping_sub((50 * i) as u8);
+        }
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 16,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".rodata".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1010,
+                    sh_offset: 0x10,
+                    sh_size: 48,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let got = decrypt_themis_strings(&elf);
+        assert_eq!(got[&0x1010].text, "System Error: hook");
+        assert_eq!(got[&0x1010].kind, "themis_packer_add50_xorlen");
+    }
+
+    #[test]
+    fn test_find_embedded_dex_payloads_parses_strings() {
+        let mut dex = vec![0u8; 0x90];
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        dex[32..36].copy_from_slice(&0x90u32.to_le_bytes()); // file_size
+        dex[36..40].copy_from_slice(&0x70u32.to_le_bytes()); // header_size
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // endian_tag
+        dex[56..60].copy_from_slice(&1u32.to_le_bytes()); // string_ids_size = 1
+        dex[60..64].copy_from_slice(&0x70u32.to_le_bytes()); // string_ids_off = 0x70
+        dex[0x70..0x74].copy_from_slice(&0x74u32.to_le_bytes()); // string_data_off = 0x74
+        dex[0x74] = 15;
+        dex[0x75..0x75 + 15].copy_from_slice(b"Lcom/xd/Themis;");
+
+        let elf = Elf64::synthetic_for_test(dex, Vec::new(), Vec::new(), Vec::new());
+        let found = find_embedded_dex_payloads(&elf);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, 0x90);
+        assert_eq!(found[0].strings, vec!["Lcom/xd/Themis;".to_string()]);
+    }
 }

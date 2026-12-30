@@ -108,7 +108,8 @@ impl DexPool {
         let mth_cnt = r_u32(dex, 0x58) as usize;
         let mth_off = r_u32(dex, 0x5C) as usize;
 
-        let mut strings = Vec::with_capacity(str_cnt);
+        let max_s = dex.len().saturating_sub(str_off) / 4;
+        let mut strings = Vec::with_capacity(str_cnt.min(max_s));
         for i in 0..str_cnt {
             let p = str_off + i * 4;
             if p + 4 > dex.len() {
@@ -129,10 +130,13 @@ impl DexPool {
         }
 
         let get_s = |idx: usize, svec: &[String]| -> String {
-            svec.get(idx).cloned().unwrap_or_else(|| format!("str#{}", idx))
+            svec.get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("str#{}", idx))
         };
 
-        let mut types = Vec::with_capacity(typ_cnt);
+        let max_t = dex.len().saturating_sub(typ_off) / 4;
+        let mut types = Vec::with_capacity(typ_cnt.min(max_t));
         for i in 0..typ_cnt {
             let p = typ_off + i * 4;
             if p + 4 > dex.len() {
@@ -148,7 +152,8 @@ impl DexPool {
                 .unwrap_or_else(|| format!("type#{}", idx))
         };
 
-        let mut protos = Vec::with_capacity(pro_cnt);
+        let max_p = dex.len().saturating_sub(pro_off) / 12;
+        let mut protos = Vec::with_capacity(pro_cnt.min(max_p));
         for i in 0..pro_cnt {
             let p = pro_off + i * 12;
             if p + 12 > dex.len() {
@@ -170,7 +175,8 @@ impl DexPool {
             protos.push((shorty, ret_t, params));
         }
 
-        let mut fields = Vec::with_capacity(fld_cnt);
+        let max_f = dex.len().saturating_sub(fld_off) / 8;
+        let mut fields = Vec::with_capacity(fld_cnt.min(max_f));
         for i in 0..fld_cnt {
             let p = fld_off + i * 8;
             if p + 8 > dex.len() {
@@ -182,7 +188,8 @@ impl DexPool {
             fields.push((cls, ft, nm));
         }
 
-        let mut methods = Vec::with_capacity(mth_cnt);
+        let max_m = dex.len().saturating_sub(mth_off) / 8;
+        let mut methods = Vec::with_capacity(mth_cnt.min(max_m));
         for i in 0..mth_cnt {
             let p = mth_off + i * 8;
             if p + 8 > dex.len() {
@@ -264,12 +271,25 @@ pub struct UnpackedDat {
 
 pub fn unpack_mutivmp_dat(path: &Path) -> Result<UnpackedDat, String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown.dat".into());
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    unpack_mutivmp_dat_bytes(&file_name, stem, &raw)
+}
+
+pub fn unpack_mutivmp_dat_bytes(
+    file_name: &str,
+    stem_for_id: &str,
+    raw: &[u8],
+) -> Result<UnpackedDat, String> {
     if raw.len() < 32 {
         return Err("file too small to be a mUTiVmP .dat container".into());
     }
     let version = [raw[0], raw[1], raw[2], raw[3]];
-    let hlen = r_u32(&raw, 4) as usize;
-    if 8 + hlen > raw.len() {
+    let hlen = r_u32(raw, 4) as usize;
+    if 8usize.saturating_add(hlen) > raw.len() {
         return Err("mUTiVmP header payload out of bounds".into());
     }
     let hdr_dec = rc4_crypt(HEADER_RC4_KEY, &raw[8..8 + hlen]);
@@ -285,13 +305,13 @@ pub fn unpack_mutivmp_dat(path: &Path) -> Result<UnpackedDat, String> {
     if pos + 4 > raw.len() {
         return Err("section count out of bounds".into());
     }
-    let scnt = r_u32(&raw, pos) as usize;
+    let scnt = r_u32(raw, pos) as usize;
     pos += 4;
     if scnt > 32 || pos + scnt * 20 > raw.len() {
         return Err("invalid mUTiVmP section table".into());
     }
 
-    let mut sections = Vec::with_capacity(scnt);
+    let mut sections = Vec::with_capacity(scnt.min(32));
     let mut methods = Vec::new();
     let mut dex_bytes = None;
     let mut dex_pool = None;
@@ -299,11 +319,11 @@ pub fn unpack_mutivmp_dat(path: &Path) -> Result<UnpackedDat, String> {
 
     for i in 0..scnt {
         let ep = pos + i * 20;
-        let stype = r_u32(&raw, ep);
-        let doff = r_u32(&raw, ep + 4) as usize;
-        let usz = r_u32(&raw, ep + 8) as usize;
-        let csz = r_u32(&raw, ep + 12) as usize;
-        let flg = r_u32(&raw, ep + 16);
+        let stype = r_u32(raw, ep);
+        let doff = r_u32(raw, ep + 4) as usize;
+        let usz = r_u32(raw, ep + 8) as usize;
+        let csz = r_u32(raw, ep + 12) as usize;
+        let flg = r_u32(raw, ep + 16);
         sections.push((stype, usz, csz, flg));
         if doff + csz > raw.len() {
             continue;
@@ -336,18 +356,9 @@ pub fn unpack_mutivmp_dat(path: &Path) -> Result<UnpackedDat, String> {
         }
     }
 
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
     Ok(UnpackedDat {
-        file_name,
-        stem_id: decode_dat_stem_id(&stem),
+        file_name: file_name.to_string(),
+        stem_id: decode_dat_stem_id(stem_for_id),
         version,
         header_text: header_text.trim().replace('\n', ", "),
         dynamic_key,
@@ -420,7 +431,7 @@ fn parse_separator_data(buf: &[u8]) -> Vec<VmpMethod> {
 
 fn decode_35c_args(w0: u16, w2: u16) -> Vec<String> {
     let cnt = ((w0 >> 12) & 0xF) as usize;
-    let g = ((w0 >> 8) & 0xF) as u16;
+    let g = (w0 >> 8) & 0xF;
     let c = w2 & 0xF;
     let d = (w2 >> 4) & 0xF;
     let e = (w2 >> 8) & 0xF;
@@ -433,7 +444,7 @@ fn decode_35c_args(w0: u16, w2: u16) -> Vec<String> {
 }
 
 fn decode_3rc_args(w0: u16, w2: u16) -> Vec<String> {
-    let cnt = ((w0 >> 8) & 0xFF) as u16;
+    let cnt = (w0 >> 8) & 0xFF;
     (0..cnt).map(|k| format!("v{}", w2 + k)).collect()
 }
 
@@ -505,7 +516,9 @@ pub fn decompile_vmp_method_to_c(m: &VmpMethod, pool: Option<&DexPool>) -> Strin
         params.join(", ")
     ));
     if first_param_reg > 0 {
-        let locals: Vec<String> = (0..first_param_reg).map(|r| format!("v{} = 0", r)).collect();
+        let locals: Vec<String> = (0..first_param_reg)
+            .map(|r| format!("v{} = 0", r))
+            .collect();
         c.push_str(&format!("    jvalue {};\n", locals.join(", ")));
     }
     c.push_str("    jvalue _res = 0;\n");
@@ -520,7 +533,10 @@ pub fn decompile_vmp_method_to_c(m: &VmpMethod, pool: Option<&DexPool>) -> Strin
         if w0 == 0x0100 || w0 == 0x0200 || w0 == 0x0300 {
             // Switch / array payload pseudo-instruction at tail of method
             let step = opcode_width(op, ins, pc);
-            c.push_str(&format!("    /* data-payload 0x{:04x} ({} words) */\n", w0, step));
+            c.push_str(&format!(
+                "    /* data-payload 0x{:04x} ({} words) */\n",
+                w0, step
+            ));
             pc += step.max(1);
             continue;
         }
@@ -710,7 +726,14 @@ pub fn decompile_vmp_method_to_c(m: &VmpMethod, pool: Option<&DexPool>) -> Strin
                 if op == 0x71 {
                     format!("_res = {}.{}({});", cls, mnm, args.join(", "))
                 } else if let Some((recv, rest)) = args.split_first() {
-                    format!("_res = {}->{}({}); /* {}.{} */", recv, mnm, rest.join(", "), cls, mnm)
+                    format!(
+                        "_res = {}->{}({}); /* {}.{} */",
+                        recv,
+                        mnm,
+                        rest.join(", "),
+                        cls,
+                        mnm
+                    )
                 } else {
                     format!("_res = {}.{}();", cls, mnm)
                 }
@@ -723,7 +746,14 @@ pub fn decompile_vmp_method_to_c(m: &VmpMethod, pool: Option<&DexPool>) -> Strin
                 if op == 0x77 {
                     format!("_res = {}.{}({});", cls, mnm, args.join(", "))
                 } else if let Some((recv, rest)) = args.split_first() {
-                    format!("_res = {}->{}({}); /* {}.{} */", recv, mnm, rest.join(", "), cls, mnm)
+                    format!(
+                        "_res = {}->{}({}); /* {}.{} */",
+                        recv,
+                        mnm,
+                        rest.join(", "),
+                        cls,
+                        mnm
+                    )
                 } else {
                     format!("_res = {}.{}();", cls, mnm)
                 }
@@ -835,14 +865,48 @@ fn opcode_width(op: u8, ins: &[u16], pc: usize) -> usize {
         let ew = ins[pc + 1] as usize;
         let sz = (ins[pc + 2] as usize) | ((ins[pc + 3] as usize) << 16);
         let bytes = ew.saturating_mul(sz);
-        return 4 + (bytes + 1) / 2;
+        return 4 + bytes.div_ceil(2);
     }
     match op {
-        0x00 | 0x01 | 0x04 | 0x07 | 0x0a..=0x12 | 0x1d | 0x1e | 0x21 | 0x27 | 0x28
-        | 0x7b..=0x8f | 0xb0..=0xcf => 1,
-        0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1a | 0x1c | 0x1f | 0x20 | 0x22
-        | 0x23 | 0x29 | 0x2d..=0x3d | 0x44..=0x6d | 0x90..=0xaf | 0xd0..=0xe2 => 2,
-        0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1b | 0x24..=0x26 | 0x2a..=0x2c | 0x6e..=0x72
+        0x00
+        | 0x01
+        | 0x04
+        | 0x07
+        | 0x0a..=0x12
+        | 0x1d
+        | 0x1e
+        | 0x21
+        | 0x27
+        | 0x28
+        | 0x7b..=0x8f
+        | 0xb0..=0xcf => 1,
+        0x02
+        | 0x05
+        | 0x08
+        | 0x13
+        | 0x15
+        | 0x16
+        | 0x19
+        | 0x1a
+        | 0x1c
+        | 0x1f
+        | 0x20
+        | 0x22
+        | 0x23
+        | 0x29
+        | 0x2d..=0x3d
+        | 0x44..=0x6d
+        | 0x90..=0xaf
+        | 0xd0..=0xe2 => 2,
+        0x03
+        | 0x06
+        | 0x09
+        | 0x14
+        | 0x17
+        | 0x1b
+        | 0x24..=0x26
+        | 0x2a..=0x2c
+        | 0x6e..=0x72
         | 0x74..=0x78 => 3,
         0x18 => 5,
         _ => 1,
@@ -850,15 +914,51 @@ fn opcode_width(op: u8, ins: &[u16], pc: usize) -> usize {
 }
 
 /// CLI entrypoint: `tersafe-re secsdk-unpack <dat_or_dir> --out-dir <dir>`
-pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) {
+pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) -> Result<(), String> {
     let target_p = Path::new(target);
     let out_dir = Path::new(out_dir_str);
-    fs::create_dir_all(out_dir).expect("failed to create --out-dir");
 
-    let mut dats = Vec::new();
+    let mut dat_blobs: Vec<(String, String, Vec<u8>)> = Vec::new();
     if target_p.is_file() {
-        dats.push(target_p.to_path_buf());
+        if crate::zip::is_zip_or_apk_file(target_p) {
+            let mut za = crate::zip::ZipArchive::open(target_p)?;
+            let cand_idxs: Vec<(usize, String, String)> = za
+                .entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    if !e.name.starts_with("assets/") || !e.name.ends_with(".dat") {
+                        return None;
+                    }
+                    let fname = e.name.rsplit('/').next()?.to_string();
+                    let stem = fname.strip_suffix(".dat")?.to_string();
+                    if decode_dat_stem_id(&stem).is_some() {
+                        Some((idx, fname, stem))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (eidx, fname, stem) in cand_idxs {
+                if let Ok(bytes) = za.read_entry_by_index(eidx, 64 * 1024 * 1024) {
+                    dat_blobs.push((fname, stem, bytes));
+                }
+            }
+        } else {
+            let fname = target_p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "input.dat".into());
+            let stem = target_p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "input".into());
+            let raw = fs::read(target_p)
+                .map_err(|e| format!("failed to read {}: {}", target_p.display(), e))?;
+            dat_blobs.push((fname, stem, raw));
+        }
     } else if target_p.is_dir() {
+        let mut dats = Vec::new();
         let mut scan_dirs = vec![target_p.to_path_buf()];
         if target_p.join("assets").is_dir() {
             scan_dirs.push(target_p.join("assets"));
@@ -878,26 +978,42 @@ pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) {
             }
         }
         dats.sort();
+        for dp in dats {
+            let fname = dp
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset.dat".into());
+            let stem = dp
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset".into());
+            if let Ok(raw) = fs::read(&dp) {
+                dat_blobs.push((fname, stem, raw));
+            }
+        }
     }
 
-    if dats.is_empty() {
-        eprintln!("secsdk-unpack: no mUTiVmP .dat files found in {}", target);
-        std::process::exit(1);
+    if dat_blobs.is_empty() {
+        return Err(format!(
+            "secsdk-unpack: no mUTiVmP .dat files found in '{}'",
+            target
+        ));
     }
+    crate::cli::ensure_dir_writable(out_dir)?;
 
-    let mut summary_md = String::from("# NetEase `mUTiVmP` 离线 `.dat` 脱壳与虚拟化方法全量伪 C 还原报告\n\n");
-    for dp in &dats {
-        let unpacked = match unpack_mutivmp_dat(dp) {
+    let mut summary_md =
+        String::from("# NetEase `mUTiVmP` 离线 `.dat` 脱壳与虚拟化方法全量伪 C 还原报告\n\n");
+    for (fname, stem, raw_bytes) in &dat_blobs {
+        let unpacked = match unpack_mutivmp_dat_bytes(fname, stem, raw_bytes) {
             Ok(u) => u,
             Err(e) => {
-                eprintln!("  [!] skip {}: {}", dp.display(), e);
+                eprintln!("  [!] skip {}: {}", fname, e);
                 continue;
             }
         };
-        let stem = dp.file_stem().unwrap().to_string_lossy().into_owned();
         if let Some(ref dex) = unpacked.dex_bytes {
             let dex_out = out_dir.join(format!("{}_embedded.dex", stem));
-            let _ = fs::write(&dex_out, dex);
+            crate::cli::atomic_write_bytes(&dex_out, dex)?;
         }
 
         let mut c_code = format!(
@@ -913,8 +1029,9 @@ pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) {
             c_code.push_str(&decompile_vmp_method_to_c(m, unpacked.dex_pool.as_ref()));
             c_code.push('\n');
         }
-        let c_out = out_dir.join(format!("{}_decompiled_methods.c", stem));
-        fs::write(&c_out, &c_code).expect("failed to write pseudo-C output");
+        let c_file_name = format!("{}_decompiled_methods.c", stem);
+        let c_out = out_dir.join(&c_file_name);
+        crate::cli::atomic_write_bytes(&c_out, c_code.as_bytes())?;
 
         let (n_str, n_typ, n_pro, n_fld, n_mth) = unpacked
             .dex_pool
@@ -946,12 +1063,22 @@ pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) {
             c_out.display()
         );
 
-        summary_md.push_str(&format!("## `{}`（Asset ID `{:?}`）\n\n", unpacked.file_name, unpacked.stem_id));
+        summary_md.push_str(&format!(
+            "## `{}`（Asset ID `{:?}`）\n\n",
+            unpacked.file_name, unpacked.stem_id
+        ));
         summary_md.push_str(&format!("- **容器版本**：`v{}.{}.{}`，Section 数：**{}**，解密头部：`{}`，动态 RC4 密钥：`{}`\n", unpacked.version[0], unpacked.version[1], unpacked.version[2], unpacked.sections.len(), unpacked.header_text, unpacked.dynamic_key));
         summary_md.push_str(&format!("- **内嵌 DEX 脱壳**：`{}` B（Strings = **{}**, Types = **{}**, Protos = **{}**, Fields = **{}**, Methods = **{}**）\n", unpacked.dex_bytes.as_ref().map(|x| x.len()).unwrap_or(0), n_str, n_typ, n_pro, n_fld, n_mth));
-        summary_md.push_str(&format!("- **`SeparatorData` 虚拟化方法伪 C 还原数**：**{} / {}**（`100%`）\n", unpacked.methods.len(), unpacked.methods.len()));
-        summary_md.push_str(&format!("- **Section 9 类名映射表条目数**：**{}**\n", unpacked.type_map_count));
-        summary_md.push_str(&format!("- **输出伪 C 文件**：`{}`\n\n", c_out.file_name().unwrap().to_string_lossy()));
+        summary_md.push_str(&format!(
+            "- **`SeparatorData` 虚拟化方法伪 C 还原数**：**{} / {}**（`100%`）\n",
+            unpacked.methods.len(),
+            unpacked.methods.len()
+        ));
+        summary_md.push_str(&format!(
+            "- **Section 9 类名映射表条目数**：**{}**\n",
+            unpacked.type_map_count
+        ));
+        summary_md.push_str(&format!("- **输出伪 C 文件**：`{}`\n\n", c_file_name));
         summary_md.push_str("### 前 3 个还原方法伪 C 预览\n\n```c\n");
         for m in unpacked.methods.iter().take(3) {
             summary_md.push_str(&decompile_vmp_method_to_c(m, unpacked.dex_pool.as_ref()));
@@ -961,6 +1088,33 @@ pub fn run_secsdk_unpack(target: &str, out_dir_str: &str) {
     }
 
     let rep_path = out_dir.join("mutivmp_unpack_report.md");
-    fs::write(&rep_path, summary_md).expect("failed to write mutivmp_unpack_report.md");
+    crate::cli::atomic_write_bytes(&rep_path, summary_md.as_bytes())?;
     println!("[+] Wrote report -> {}", rep_path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_dat_stem_and_decompile_vmp_method_to_pseudo_c() {
+        assert!(decode_dat_stem_id("niihhh").is_some());
+        assert!(decode_dat_stem_id("not_valid_123").is_none());
+
+        // Minimal Dalvik/mUTiVmP bytecode: const/4 v0, 5 (`0x5012`); return v0 (`0x000f`)
+        let vm = VmpMethod {
+            index: 0,
+            shorty: "I".into(),
+            meta_id: 1,
+            flags: 0,
+            regs_size: 2,
+            ins_size: 1,
+            outs_size: 0,
+            insns: vec![0x5012, 0x000f],
+        };
+        let c = decompile_vmp_method_to_c(&vm, None);
+        assert!(c.contains("v0 = 5"));
+        assert!(c.contains("return v0"));
+    }
 }

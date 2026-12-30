@@ -5,7 +5,7 @@
 
 use std::env;
 use std::ffi::{c_void, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 pub const UC_ARCH_ARM64: i32 = 2;
@@ -225,13 +225,8 @@ fn load_sym<T: Copy>(lib: &dynlib::Lib, name: &str) -> Result<T, String> {
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
 }
 
-fn discover_candidates(override_path: Option<&str>) -> Vec<PathBuf> {
+fn discover_auto_candidates() -> Vec<PathBuf> {
     let mut cands = Vec::new();
-    if let Some(p) = override_path {
-        if !p.trim().is_empty() {
-            cands.push(PathBuf::from(p));
-        }
-    }
     if let Ok(env_p) = env::var("UNICORN_LIB") {
         if !env_p.trim().is_empty() {
             cands.push(PathBuf::from(env_p));
@@ -264,8 +259,17 @@ fn discover_candidates(override_path: Option<&str>) -> Vec<PathBuf> {
                     if let Ok(rd) = std::fs::read_dir(pr) {
                         for entry in rd.flatten() {
                             let epath = entry.path();
-                            let d1 = epath.join("site-packages").join("unicorn").join("lib").join("unicorn.dll");
-                            let d2 = epath.join("Lib").join("site-packages").join("unicorn").join("lib").join("unicorn.dll");
+                            let d1 = epath
+                                .join("site-packages")
+                                .join("unicorn")
+                                .join("lib")
+                                .join("unicorn.dll");
+                            let d2 = epath
+                                .join("Lib")
+                                .join("site-packages")
+                                .join("unicorn")
+                                .join("lib")
+                                .join("unicorn.dll");
                             if d1.is_file() {
                                 cands.push(d1);
                             }
@@ -281,9 +285,20 @@ fn discover_candidates(override_path: Option<&str>) -> Vec<PathBuf> {
 
     #[cfg(unix)]
     {
-        for dir in ["/usr/local/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/opt/homebrew/lib"] {
+        for dir in [
+            "/usr/local/lib",
+            "/usr/lib",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/opt/homebrew/lib",
+        ] {
             let p = Path::new(dir);
-            for name in ["libunicorn.so.2", "libunicorn.so", "libunicorn.2.dylib", "libunicorn.dylib"] {
+            for name in [
+                "libunicorn.so.2",
+                "libunicorn.so",
+                "libunicorn.2.dylib",
+                "libunicorn.dylib",
+            ] {
                 let cand = p.join(name);
                 if cand.is_file() {
                     cands.push(cand);
@@ -296,36 +311,60 @@ fn discover_candidates(override_path: Option<&str>) -> Vec<PathBuf> {
 }
 
 impl UnicornApi {
+    /// Load Unicorn Engine 2.x shared library.
+    /// When `override_path` (`--unicorn-lib`) is explicitly provided, strictly attempts ONLY that
+    /// path and returns an immediate error if it cannot be opened (never silently falling back).
     pub fn load(override_path: Option<&str>) -> Result<Self, String> {
-        let mut chosen: Option<(dynlib::Lib, String)> = None;
-        for path in discover_candidates(override_path) {
-            if path.is_file() {
-                if let Some(lib) = dynlib::Lib::open(&path) {
-                    chosen = Some((lib, path.to_string_lossy().into_owned()));
-                    break;
+        let (lib, loaded_from) = if let Some(explicit) = override_path {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() {
+                return Err("--unicorn-lib path must not be empty".to_string());
+            }
+            let p = Path::new(trimmed);
+            if !p.is_file() {
+                return Err(format!(
+                    "explicit --unicorn-lib '{}' does not exist or is not a regular file",
+                    trimmed
+                ));
+            }
+            let lib = dynlib::Lib::open(p).ok_or_else(|| {
+                format!(
+                    "failed to open explicit --unicorn-lib '{}' as a native shared library",
+                    trimmed
+                )
+            })?;
+            (lib, p.to_string_lossy().into_owned())
+        } else {
+            let mut chosen: Option<(dynlib::Lib, String)> = None;
+            for path in discover_auto_candidates() {
+                if path.is_file() {
+                    if let Some(lib) = dynlib::Lib::open(&path) {
+                        chosen = Some((lib, path.to_string_lossy().into_owned()));
+                        break;
+                    }
                 }
             }
-        }
 
-        if chosen.is_none() {
-            let names: &[&str] = if cfg!(windows) {
-                &["unicorn.dll"]
-            } else if cfg!(target_os = "macos") {
-                &["libunicorn.2.dylib", "libunicorn.dylib"]
-            } else {
-                &["libunicorn.so.2", "libunicorn.so"]
-            };
-            for nm in names {
-                if let Some(lib) = dynlib::Lib::open_name(nm) {
-                    chosen = Some((lib, (*nm).to_string()));
-                    break;
+            if chosen.is_none() {
+                let names: &[&str] = if cfg!(windows) {
+                    &["unicorn.dll"]
+                } else if cfg!(target_os = "macos") {
+                    &["libunicorn.2.dylib", "libunicorn.dylib"]
+                } else {
+                    &["libunicorn.so.2", "libunicorn.so"]
+                };
+                for nm in names {
+                    if let Some(lib) = dynlib::Lib::open_name(nm) {
+                        chosen = Some((lib, (*nm).to_string()));
+                        break;
+                    }
                 }
             }
-        }
 
-        let (lib, loaded_from) = chosen.ok_or_else(|| {
-            "could not locate Unicorn Engine 2.x shared library (unicorn.dll / libunicorn.so.2). Pass --unicorn-lib <path> or set UNICORN_LIB.".to_string()
-        })?;
+            chosen.ok_or_else(|| {
+                "could not locate Unicorn Engine 2.x shared library (unicorn.dll / libunicorn.so.2). Pass --unicorn-lib <path> or set UNICORN_LIB.".to_string()
+            })?
+        };
 
         Ok(Self {
             uc_version: load_sym(&lib, "uc_version")?,
@@ -381,7 +420,12 @@ impl UnicornApi {
     pub fn mem_map(&self, uc: UcHandle, addr: u64, size: usize, perms: u32) -> Result<(), String> {
         let err = unsafe { (self.uc_mem_map)(uc, addr, size, perms) };
         if err != 0 {
-            Err(format!("mem_map(0x{:x}, 0x{:x}): {}", addr, size, self.strerror(err)))
+            Err(format!(
+                "mem_map(0x{:x}, 0x{:x}): {}",
+                addr,
+                size,
+                self.strerror(err)
+            ))
         } else {
             Ok(())
         }
@@ -393,7 +437,12 @@ impl UnicornApi {
         }
         let err = unsafe { (self.uc_mem_write)(uc, addr, bytes.as_ptr(), bytes.len()) };
         if err != 0 {
-            Err(format!("mem_write(0x{:x}, {}): {}", addr, bytes.len(), self.strerror(err)))
+            Err(format!(
+                "mem_write(0x{:x}, {}): {}",
+                addr,
+                bytes.len(),
+                self.strerror(err)
+            ))
         } else {
             Ok(())
         }
@@ -405,7 +454,12 @@ impl UnicornApi {
         }
         let err = unsafe { (self.uc_mem_read)(uc, addr, out.as_mut_ptr(), out.len()) };
         if err != 0 {
-            Err(format!("mem_read(0x{:x}, {}): {}", addr, out.len(), self.strerror(err)))
+            Err(format!(
+                "mem_read(0x{:x}, {}): {}",
+                addr,
+                out.len(),
+                self.strerror(err)
+            ))
         } else {
             Ok(())
         }
@@ -435,7 +489,15 @@ impl UnicornApi {
     ) -> Result<UcHook, String> {
         let mut hh: UcHook = 0;
         let err = unsafe {
-            (self.uc_hook_add)(uc, &mut hh, UC_HOOK_CODE, cb as *const c_void, user_data, begin, end)
+            (self.uc_hook_add)(
+                uc,
+                &mut hh,
+                UC_HOOK_CODE,
+                cb as *const c_void,
+                user_data,
+                begin,
+                end,
+            )
         };
         if err != 0 {
             Err(format!("hook_add_code: {}", self.strerror(err)))
@@ -452,7 +514,15 @@ impl UnicornApi {
     ) -> Result<UcHook, String> {
         let mut hh: UcHook = 0;
         let err = unsafe {
-            (self.uc_hook_add)(uc, &mut hh, UC_HOOK_INTR, cb as *const c_void, user_data, 1, 0)
+            (self.uc_hook_add)(
+                uc,
+                &mut hh,
+                UC_HOOK_INTR,
+                cb as *const c_void,
+                user_data,
+                1,
+                0,
+            )
         };
         if err != 0 {
             Err(format!("hook_add_intr: {}", self.strerror(err)))
@@ -513,7 +583,13 @@ impl UnicornApi {
         }
     }
 
-    pub fn emu_start(&self, uc: UcHandle, begin: u64, until: u64, count: usize) -> Result<(), String> {
+    pub fn emu_start(
+        &self,
+        uc: UcHandle,
+        begin: u64,
+        until: u64,
+        count: usize,
+    ) -> Result<(), String> {
         let err = unsafe { (self.uc_emu_start)(uc, begin, until, 0, count) };
         if err != 0 {
             Err(self.strerror(err))
@@ -533,4 +609,22 @@ impl UnicornApi {
 #[allow(dead_code)]
 fn _keep_cstring() -> Option<CString> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_explicit_invalid_unicorn_lib_never_falls_back_to_system() {
+        let err1 = UnicornApi::load(Some(""))
+            .err()
+            .expect("empty override must fail");
+        assert!(err1.contains("must not be empty"), "got: {}", err1);
+
+        let err2 = UnicornApi::load(Some("/definitely/nonexistent/unicorn_v170.dll"))
+            .err()
+            .expect("missing explicit path must fail without fallback");
+        assert!(err2.contains("explicit --unicorn-lib"), "got: {}", err2);
+    }
 }

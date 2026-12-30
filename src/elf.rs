@@ -1,4 +1,8 @@
-use std::collections::BTreeMap;
+//! Overflow-hardened 64-bit ARM64 ELF parser (`Elf64`), `ELF32` architecture detector,
+//! and headerless raw ARM64 shellcode / cloud-payload memory view constructor (`from_raw_arm64`).
+
+use crate::arm64::decode_b_bl_target;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -64,28 +68,50 @@ pub struct Elf64 {
     dyn_init_array: Option<(u64, u64)>,
     dyn_relocs: Vec<RelocEntry>,
     dyn_syms: Vec<DynSymEntry>,
+    raw_base_va: Option<u64>,
 }
 
+#[inline]
 pub fn r_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
+    b.get(off..off.saturating_add(2))
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0)
 }
+
+#[inline]
 pub fn r_i32(b: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    b.get(off..off.saturating_add(4))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(i32::from_le_bytes)
+        .unwrap_or(0)
 }
+
+#[inline]
 pub fn r_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    b.get(off..off.saturating_add(4))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
 }
+
+#[inline]
 pub fn r_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
-    ])
+    b.get(off..off.saturating_add(8))
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0)
 }
 
 pub fn read_cstr(b: &[u8], off: usize) -> String {
     if off >= b.len() {
         return String::new();
     }
-    let end = b[off..].iter().position(|&c| c == 0).map(|p| off + p).unwrap_or(b.len());
+    let end = b[off..]
+        .iter()
+        .position(|&c| c == 0)
+        .map(|p| off + p)
+        .unwrap_or(b.len());
     String::from_utf8_lossy(&b[off..end]).into_owned()
 }
 
@@ -128,34 +154,60 @@ pub fn shannon_entropy(slice: &[u8]) -> f64 {
     h
 }
 
+/// Returns true if `data` is a 32-bit ELF (`EI_CLASS == ELFCLASS32`), such as `armeabi-v7a` `.so` files.
+pub fn is_elf32_binary(data: &[u8]) -> bool {
+    data.len() >= 20 && &data[0..4] == b"\x7fELF" && data[4] == 1
+}
+
 fn va_to_off_segs(va: u64, segs: &[ProgramSeg], data_len: usize) -> Option<usize> {
     for seg in segs {
-        if va >= seg.p_vaddr && va < seg.p_vaddr + seg.p_filesz {
-            let off = (seg.p_offset + (va - seg.p_vaddr)) as usize;
-            if off < data_len {
-                return Some(off);
+        let seg_end = seg.p_vaddr.saturating_add(seg.p_filesz);
+        if va >= seg.p_vaddr && va < seg_end {
+            let delta = va - seg.p_vaddr;
+            if let Some(foff) = seg.p_offset.checked_add(delta) {
+                if let Ok(off) = usize::try_from(foff) {
+                    if off < data_len {
+                        return Some(off);
+                    }
+                }
             }
         }
     }
     None
 }
 
-fn parse_program_headers(data: &[u8]) -> (Vec<ProgramSeg>, Option<(usize, usize)>, Option<(u64, usize, usize)>) {
+type ParsedPhdrs = (
+    Vec<ProgramSeg>,
+    Option<(usize, usize)>,
+    Option<(u64, usize, usize)>,
+);
+
+fn parse_program_headers(data: &[u8]) -> ParsedPhdrs {
     let mut loads = Vec::new();
     let mut pt_dyn = None;
     let mut pt_eh_hdr = None;
     if data.len() < 64 {
         return (loads, pt_dyn, pt_eh_hdr);
     }
-    let e_phoff = r_u64(data, 32) as usize;
+    let Ok(e_phoff) = usize::try_from(r_u64(data, 32)) else {
+        return (loads, pt_dyn, pt_eh_hdr);
+    };
     let e_phentsize = r_u16(data, 54) as usize;
     let e_phnum = r_u16(data, 56) as usize;
-    if e_phentsize < 56 {
+    if e_phentsize < 56 || e_phoff >= data.len() {
         return (loads, pt_dyn, pt_eh_hdr);
     }
     for i in 0..e_phnum {
-        let o = e_phoff + i * e_phentsize;
-        if o + 56 > data.len() {
+        let Some(step) = i.checked_mul(e_phentsize) else {
+            break;
+        };
+        let Some(o) = e_phoff.checked_add(step) else {
+            break;
+        };
+        let Some(end) = o.checked_add(56) else {
+            break;
+        };
+        if end > data.len() {
             break;
         }
         let p_type = r_u32(data, o);
@@ -173,15 +225,22 @@ fn parse_program_headers(data: &[u8]) -> (Vec<ProgramSeg>, Option<(usize, usize)
                 p_flags,
             }),
             2 => {
-                let off = p_offset as usize;
-                let sz = (p_filesz as usize).min(data.len().saturating_sub(off));
-                pt_dyn = Some((off, sz));
+                if let Ok(off) = usize::try_from(p_offset) {
+                    if off < data.len() {
+                        let req = usize::try_from(p_filesz).unwrap_or(usize::MAX);
+                        let sz = req.min(data.len() - off);
+                        pt_dyn = Some((off, sz));
+                    }
+                }
             }
             0x6474_e550 => {
-                // PT_GNU_EH_FRAME (.eh_frame_hdr)
-                let off = p_offset as usize;
-                let sz = (p_filesz as usize).min(data.len().saturating_sub(off));
-                pt_eh_hdr = Some((p_vaddr, off, sz));
+                if let Ok(off) = usize::try_from(p_offset) {
+                    if off < data.len() {
+                        let req = usize::try_from(p_filesz).unwrap_or(usize::MAX);
+                        let sz = req.min(data.len() - off);
+                        pt_eh_hdr = Some((p_vaddr, off, sz));
+                    }
+                }
             }
             _ => {}
         }
@@ -189,34 +248,69 @@ fn parse_program_headers(data: &[u8]) -> (Vec<ProgramSeg>, Option<(usize, usize)
     (loads, pt_dyn, pt_eh_hdr)
 }
 
+fn is_arm64_func_prologue(insn: u32) -> bool {
+    // PACIASP / PACIBSP / BTI c / BTI jc
+    if matches!(insn, 0xD503_233F | 0xD503_237F | 0xD503_245F | 0xD503_24DF) {
+        return true;
+    }
+    // STP Xt1, Xt2, [SP, #-imm]! (64-bit pre-index `1010_1001_10.. .... .... ..11_111. ....`)
+    if (insn & 0xFFC0_03E0) == 0xA980_03E0 {
+        return true;
+    }
+    // SUB SP, SP, #imm (`1101_0001_00.. .... .... ..11_1111_1111`)
+    if (insn & 0xFF80_03FF) == 0xD100_03FF {
+        return true;
+    }
+    false
+}
+
 impl Elf64 {
     pub fn parse(data: Vec<u8>) -> Result<Self, String> {
+        if is_elf32_binary(&data) {
+            return Err(
+                "Unsupported 32-bit ELF (ELF32/ARM32) binary; ARM64 ELF64 expected".to_string(),
+            );
+        }
         if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 {
             return Err("Not a valid 64-bit ELF binary".to_string());
         }
 
         let (loads, pt_dyn, pt_eh_hdr) = parse_program_headers(&data);
 
-        let e_shoff = r_u64(&data, 40) as usize;
+        let e_shoff = usize::try_from(r_u64(&data, 40)).unwrap_or(0);
         let e_shentsize = r_u16(&data, 58) as usize;
         let e_shnum = r_u16(&data, 60) as usize;
         let e_shstrndx = r_u16(&data, 62) as usize;
 
-        let shstr_off = if e_shoff > 0
-            && e_shentsize >= 64
-            && e_shstrndx < e_shnum
-            && e_shoff + (e_shstrndx + 1) * e_shentsize <= data.len()
-        {
-            r_u64(&data, e_shoff + e_shstrndx * e_shentsize + 24) as usize
+        let shstr_off = if e_shoff > 0 && e_shentsize >= 64 && e_shstrndx < e_shnum {
+            e_shstrndx
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(e_shentsize))
+                .and_then(|bytes| e_shoff.checked_add(bytes))
+                .filter(|&end| end <= data.len())
+                .and_then(|_| {
+                    let hdr_pos = e_shoff + e_shstrndx * e_shentsize + 24;
+                    usize::try_from(r_u64(&data, hdr_pos)).ok()
+                })
+                .filter(|&off| off < data.len())
+                .unwrap_or(0)
         } else {
             0
         };
 
         let mut sections = Vec::new();
-        if e_shoff > 0 && e_shentsize >= 64 {
+        if e_shoff > 0 && e_shentsize >= 64 && e_shoff < data.len() {
             for i in 0..e_shnum {
-                let o = e_shoff + i * e_shentsize;
-                if o + 64 > data.len() {
+                let Some(step) = i.checked_mul(e_shentsize) else {
+                    break;
+                };
+                let Some(o) = e_shoff.checked_add(step) else {
+                    break;
+                };
+                let Some(end) = o.checked_add(64) else {
+                    break;
+                };
+                if end > data.len() {
                     break;
                 }
                 let sh_name = r_u32(&data, o) as usize;
@@ -227,7 +321,11 @@ impl Elf64 {
                 let sh_link = r_u32(&data, o + 40);
                 let sh_entsize = r_u64(&data, o + 56);
                 let name = if shstr_off > 0 {
-                    read_cstr(&data, shstr_off + sh_name)
+                    shstr_off
+                        .checked_add(sh_name)
+                        .filter(|&so| so < data.len())
+                        .map(|so| read_cstr(&data, so))
+                        .unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -243,12 +341,13 @@ impl Elf64 {
             }
         }
 
-        // Synthesize fallback `.text` and `.data` sections for section-stripped packed ELFs (e.g. `libsharewind.so`)
+        // Synthesize fallback `.text` and `.data` sections for section-stripped packed ELFs
         if !sections.iter().any(|s| s.name == ".text") {
-            let mut exec_segs: Vec<&ProgramSeg> =
-                loads.iter().filter(|s| (s.p_flags & 1) != 0 && s.p_filesz > 0).collect();
-            // Pick largest PF_X segment as primary `.text`, and keep any extra PF_X segments as `.text.extra`
-            exec_segs.sort_by(|a, b| b.p_filesz.cmp(&a.p_filesz));
+            let mut exec_segs: Vec<&ProgramSeg> = loads
+                .iter()
+                .filter(|s| (s.p_flags & 1) != 0 && s.p_filesz > 0)
+                .collect();
+            exec_segs.sort_by_key(|b| std::cmp::Reverse(b.p_filesz));
             for (idx, seg) in exec_segs.iter().enumerate() {
                 sections.push(Section {
                     name: if idx == 0 {
@@ -266,9 +365,20 @@ impl Elf64 {
             }
         }
         if !sections.iter().any(|s| s.name == ".data") {
-            for seg in loads.iter().filter(|s| (s.p_flags & 2) != 0 && (s.p_flags & 1) == 0 && s.p_filesz > 0) {
+            let rw_segs: Vec<&ProgramSeg> = loads
+                .iter()
+                .filter(|s| (s.p_flags & 2) != 0 && (s.p_flags & 1) == 0 && s.p_filesz > 0)
+                .collect();
+            for (idx, seg) in rw_segs.iter().enumerate() {
+                let sname = if rw_segs.len() >= 2 && idx == 0 {
+                    ".data.rel.ro".to_string()
+                } else if (rw_segs.len() >= 2 && idx == 1) || (rw_segs.len() == 1 && idx == 0) {
+                    ".data".to_string()
+                } else {
+                    format!(".data.{}", idx)
+                };
                 sections.push(Section {
-                    name: ".data".to_string(),
+                    name: sname,
                     sh_type: 1,
                     sh_addr: seg.p_vaddr,
                     sh_offset: seg.p_offset,
@@ -276,7 +386,6 @@ impl Elf64 {
                     sh_link: 0,
                     sh_entsize: 0,
                 });
-                break;
             }
         }
 
@@ -287,15 +396,31 @@ impl Elf64 {
                 11 => ".dynsym",
                 _ => continue,
             };
-            if sec.sh_entsize == 0 || (sec.sh_link as usize) >= sections.len() {
+            if sec.sh_entsize < 24 || (sec.sh_link as usize) >= sections.len() {
+                continue;
+            }
+            let Ok(sec_off) = usize::try_from(sec.sh_offset) else {
+                continue;
+            };
+            let Ok(ent_sz) = usize::try_from(sec.sh_entsize) else {
+                continue;
+            };
+            if sec_off >= data.len() {
                 continue;
             }
             let strtab = &sections[sec.sh_link as usize];
-            let str_base = strtab.sh_offset as usize;
-            let count = (sec.sh_size / sec.sh_entsize) as usize;
+            let Ok(str_base) = usize::try_from(strtab.sh_offset) else {
+                continue;
+            };
+            let max_possible = (data.len() - sec_off) / ent_sz;
+            let count = usize::try_from(sec.sh_size / sec.sh_entsize)
+                .unwrap_or(max_possible)
+                .min(max_possible);
             for i in 0..count {
-                let o = sec.sh_offset as usize + i * (sec.sh_entsize as usize);
-                if o + 24 > data.len() {
+                let Some(o) = i.checked_mul(ent_sz).and_then(|s| sec_off.checked_add(s)) else {
+                    break;
+                };
+                if o.saturating_add(24) > data.len() {
                     break;
                 }
                 let st_name = r_u32(&data, o) as usize;
@@ -303,7 +428,10 @@ impl Elf64 {
                 let st_shndx = r_u16(&data, o + 6);
                 let st_value = r_u64(&data, o + 8);
                 let st_size = r_u64(&data, o + 16);
-                let name = read_cstr(&data, str_base + st_name);
+                let Some(name_off) = str_base.checked_add(st_name) else {
+                    continue;
+                };
+                let name = read_cstr(&data, name_off);
                 if name.is_empty() {
                     continue;
                 }
@@ -322,23 +450,28 @@ impl Elf64 {
         let mut rela_relative = BTreeMap::new();
         for sec in &sections {
             if sec.sh_type == 4 && sec.sh_entsize == 24 {
-                let cnt = (sec.sh_size / 24) as usize;
+                let Ok(sec_off) = usize::try_from(sec.sh_offset) else {
+                    continue;
+                };
+                if sec_off >= data.len() {
+                    continue;
+                }
+                let max_cnt = (data.len() - sec_off) / 24;
+                let cnt = usize::try_from(sec.sh_size / 24)
+                    .unwrap_or(max_cnt)
+                    .min(max_cnt);
                 for i in 0..cnt {
-                    let o = sec.sh_offset as usize + i * 24;
-                    if o + 24 > data.len() {
-                        break;
-                    }
+                    let o = sec_off + i * 24;
                     let r_offset = r_u64(&data, o);
                     let r_info = r_u64(&data, o + 8);
                     let r_addend = r_u64(&data, o + 16);
-                    if (r_info & 0xFFFFFFFF) == 1027 {
+                    if (r_info & 0xFFFF_FFFF) == 1027 {
                         rela_relative.insert(r_offset, r_addend);
                     }
                 }
             }
         }
 
-        // Parse PT_DYNAMIC for DT_INIT, DT_INIT_ARRAY, and section-stripped dynamic symbols/relocations
         let mut dt_init = None;
         let mut dyn_init_array = None;
         let mut dyn_relocs = Vec::new();
@@ -357,20 +490,26 @@ impl Elf64 {
             let mut dt_hash = None;
 
             let mut p = 0usize;
-            while p + 16 <= d_sz {
-                let tag = r_u64(&data, d_off + p);
-                let val = r_u64(&data, d_off + p + 8);
+            while p.saturating_add(16) <= d_sz {
+                let Some(entry_off) = d_off.checked_add(p) else {
+                    break;
+                };
+                if entry_off.saturating_add(16) > data.len() {
+                    break;
+                }
+                let tag = r_u64(&data, entry_off);
+                let val = r_u64(&data, entry_off + 8);
                 if tag == 0 {
                     break;
                 }
                 match tag {
-                    2 => dt_pltrelsz = val as usize,
+                    2 => dt_pltrelsz = usize::try_from(val).unwrap_or(0),
                     4 => dt_hash = Some(val),
                     5 => dt_strtab = Some(val),
                     6 => dt_symtab = Some(val),
                     7 => dt_rela = Some(val),
-                    8 => dt_relasz = val as usize,
-                    10 => dt_strsz = val as usize,
+                    8 => dt_relasz = usize::try_from(val).unwrap_or(0),
+                    10 => dt_strsz = usize::try_from(val).unwrap_or(0),
                     12 => {
                         if val != 0 {
                             dt_init = Some(val);
@@ -390,19 +529,17 @@ impl Elf64 {
                 }
             }
 
-            // Merge dynamic relocations from PT_DYNAMIC (handles section-stripped ELFs and
-            // partial-section ELFs like `libthemis.so` that keep `.rela.plt` but strip `.rela.dyn`)
-            let has_sec_rela = sections.iter().any(|s| s.sh_type == 4 && s.sh_entsize == 24);
+            let has_sec_rela = sections
+                .iter()
+                .any(|s| s.sh_type == 4 && s.sh_entsize == 24);
             let mut max_sym_idx = 0usize;
             for (rva_opt, rsz) in [(dt_rela, dt_relasz), (dt_jmprel, dt_pltrelsz)] {
                 if let Some(rva) = rva_opt {
                     if let Some(roff) = va_to_off_segs(rva, &loads, data.len()) {
-                        let cnt = rsz / 24;
+                        let max_cnt = (data.len() - roff) / 24;
+                        let cnt = (rsz / 24).min(max_cnt);
                         for i in 0..cnt {
                             let o = roff + i * 24;
-                            if o + 24 > data.len() {
-                                break;
-                            }
                             let r_offset = r_u64(&data, o);
                             let r_info = r_u64(&data, o + 8);
                             let r_addend = r_u64(&data, o + 16);
@@ -425,7 +562,6 @@ impl Elf64 {
                 }
             }
 
-            // Fallback dynamic symbol table when section headers lack SHT_DYNSYM
             if !sections.iter().any(|s| s.sh_type == 11) {
                 if let (Some(sym_va), Some(str_va)) = (dt_symtab, dt_strtab) {
                     if let (Some(sym_off), Some(str_off)) = (
@@ -434,18 +570,19 @@ impl Elf64 {
                     ) {
                         let nchain = dt_hash
                             .and_then(|hva| va_to_off_segs(hva, &loads, data.len()))
-                            .filter(|&hoff| hoff + 8 <= data.len())
+                            .filter(|&hoff| hoff.saturating_add(8) <= data.len())
                             .map(|hoff| r_u32(&data, hoff + 4) as usize);
+                        let max_avail = (data.len() - sym_off) / 24;
                         let upper = if let Some(nc) = nchain {
-                            nc
+                            nc.min(max_avail)
                         } else if str_off > sym_off {
-                            (str_off - sym_off) / 24
+                            ((str_off - sym_off) / 24).min(max_avail)
                         } else {
-                            (max_sym_idx + 64).min(4096)
+                            (max_sym_idx.saturating_add(64)).min(4096).min(max_avail)
                         };
                         for i in 0..upper {
                             let o = sym_off + i * 24;
-                            if o + 24 > data.len() || (str_off > sym_off && o + 24 > str_off) {
+                            if str_off > sym_off && o + 24 > str_off {
                                 break;
                             }
                             let st_name = r_u32(&data, o) as usize;
@@ -456,7 +593,10 @@ impl Elf64 {
                             if dt_strsz > 0 && st_name >= dt_strsz {
                                 break;
                             }
-                            let name = read_cstr(&data, str_off + st_name);
+                            let Some(name_off) = str_off.checked_add(st_name) else {
+                                break;
+                            };
+                            let name = read_cstr(&data, name_off);
                             dyn_syms.push(DynSymEntry {
                                 name: name.clone(),
                                 value: st_value,
@@ -482,7 +622,9 @@ impl Elf64 {
         let mut addr_to_name = BTreeMap::new();
         for s in &symbols {
             if s.shndx != 0 && s.value != 0 && s.sym_type == 2 {
-                addr_to_name.entry(s.value).or_insert_with(|| s.name.clone());
+                addr_to_name
+                    .entry(s.value)
+                    .or_insert_with(|| s.name.clone());
             }
         }
         if let Some(init_va) = dt_init {
@@ -509,7 +651,140 @@ impl Elf64 {
             dyn_init_array,
             dyn_relocs,
             dyn_syms,
+            raw_base_va: None,
         })
+    }
+
+    /// Construct an `Elf64` analysis view over a headerless raw ARM64 code/memory dump or
+    /// cloud-delivered `.bin` payload mapped at `base_va`.
+    /// Automatically discovers function entry points via ARM64 prologues and `BL` call targets.
+    pub fn from_raw_arm64(data: Vec<u8>, base_va: u64) -> Result<Self, String> {
+        if data.len() < 4 {
+            return Err("raw ARM64 image must be at least 4 bytes".to_string());
+        }
+        let img_len = data.len() as u64;
+        let end_va = base_va
+            .checked_add(img_len)
+            .ok_or_else(|| "raw ARM64 base_va + size overflows 64-bit address space".to_string())?;
+
+        let sections = vec![Section {
+            name: ".text".to_string(),
+            sh_type: 1,
+            sh_addr: base_va,
+            sh_offset: 0,
+            sh_size: img_len,
+            sh_link: 0,
+            sh_entsize: 0,
+        }];
+
+        let mut starts = BTreeSet::new();
+        starts.insert(base_va);
+        let mut p = 0usize;
+        while p + 4 <= data.len() {
+            let va = base_va + (p as u64);
+            let insn = r_u32(&data, p);
+            // Direct BL target inside image
+            if (insn & 0xFC00_0000) == 0x9400_0000 {
+                if let Some((true, tgt)) = decode_b_bl_target(va, insn) {
+                    if tgt >= base_va && tgt + 4 <= end_va && ((tgt - base_va) & 3) == 0 {
+                        starts.insert(tgt);
+                    }
+                }
+            }
+            // Prologue at start or following RET / UDF / 0-padding / unconditional B
+            if is_arm64_func_prologue(insn) {
+                let prev_boundary = if p == 0 {
+                    true
+                } else {
+                    let prev = r_u32(&data, p - 4);
+                    prev == 0xD65F_03C0
+                        || prev == 0xD65F_0FFF
+                        || prev == 0
+                        || (prev & 0xFC00_0000) == 0x1400_0000
+                };
+                if prev_boundary {
+                    starts.insert(va);
+                }
+            }
+            p += 4;
+        }
+
+        let ordered: Vec<u64> = starts.into_iter().collect();
+        let mut fdes = Vec::with_capacity(ordered.len());
+        let mut symbols = Vec::with_capacity(ordered.len());
+        let mut addr_to_name = BTreeMap::new();
+
+        for (idx, &f_start) in ordered.iter().enumerate() {
+            let f_end = ordered.get(idx + 1).copied().unwrap_or(end_va);
+            if f_end > f_start {
+                let sz = f_end - f_start;
+                fdes.push(FdeFunc {
+                    start: f_start,
+                    end: f_end,
+                    size: sz,
+                });
+                let sym_name = format!("raw_sub_{:08x}", f_start);
+                addr_to_name.insert(f_start, sym_name.clone());
+                symbols.push(Symbol {
+                    name: sym_name,
+                    value: f_start,
+                    size: sz,
+                    bind: 1,
+                    sym_type: 2,
+                    shndx: 1,
+                    table: ".raw",
+                });
+            }
+        }
+
+        Ok(Self {
+            data,
+            sections,
+            symbols,
+            rela_relative: BTreeMap::new(),
+            addr_to_name,
+            fdes,
+            dt_init: None,
+            dyn_init_array: None,
+            dyn_relocs: Vec::new(),
+            dyn_syms: Vec::new(),
+            raw_base_va: Some(base_va),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_raw_image(&self) -> bool {
+        self.raw_base_va.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(
+        data: Vec<u8>,
+        sections: Vec<Section>,
+        symbols: Vec<Symbol>,
+        fdes: Vec<FdeFunc>,
+    ) -> Self {
+        let mut addr_to_name = BTreeMap::new();
+        for s in &symbols {
+            if s.value != 0 && !s.name.is_empty() {
+                addr_to_name
+                    .entry(s.value)
+                    .or_insert_with(|| s.name.clone());
+            }
+        }
+        Self {
+            data,
+            sections,
+            symbols,
+            rela_relative: BTreeMap::new(),
+            addr_to_name,
+            fdes,
+            dt_init: None,
+            dyn_init_array: None,
+            dyn_relocs: Vec::new(),
+            dyn_syms: Vec::new(),
+            raw_base_va: None,
+        }
     }
 
     pub fn section(&self, name: &str) -> Option<&Section> {
@@ -520,21 +795,32 @@ impl Elf64 {
     pub fn exec_ranges(&self) -> Vec<(u64, usize, usize)> {
         let mut out = Vec::new();
         for s in &self.sections {
-            if (s.name == ".text" || s.name.starts_with(".text.")) && s.sh_type != 8 && s.sh_size > 0 {
-                let off = s.sh_offset as usize;
-                let sz = (s.sh_size as usize).min(self.data.len().saturating_sub(off));
-                if sz > 0 {
-                    out.push((s.sh_addr, off, sz));
+            if (s.name == ".text" || s.name.starts_with(".text."))
+                && s.sh_type != 8
+                && s.sh_size > 0
+            {
+                if let Ok(off) = usize::try_from(s.sh_offset) {
+                    if off < self.data.len() {
+                        let req = usize::try_from(s.sh_size).unwrap_or(usize::MAX);
+                        let sz = req.min(self.data.len() - off);
+                        if sz > 0 {
+                            out.push((s.sh_addr, off, sz));
+                        }
+                    }
                 }
             }
         }
         if out.is_empty() {
             for seg in self.program_loads() {
                 if (seg.p_flags & 1) != 0 && seg.p_filesz > 0 {
-                    let off = seg.p_offset as usize;
-                    let sz = (seg.p_filesz as usize).min(self.data.len().saturating_sub(off));
-                    if sz > 0 {
-                        out.push((seg.p_vaddr, off, sz));
+                    if let Ok(off) = usize::try_from(seg.p_offset) {
+                        if off < self.data.len() {
+                            let req = usize::try_from(seg.p_filesz).unwrap_or(usize::MAX);
+                            let sz = req.min(self.data.len() - off);
+                            if sz > 0 {
+                                out.push((seg.p_vaddr, off, sz));
+                            }
+                        }
                     }
                 }
             }
@@ -544,12 +830,12 @@ impl Elf64 {
 
     pub fn is_exec_va(&self, va: u64) -> bool {
         for (sva, _, sz) in self.exec_ranges() {
-            if va >= sva && va < sva + (sz as u64) {
+            if va >= sva && va < sva.saturating_add(sz as u64) {
                 return true;
             }
         }
         if let Some(plt) = self.section(".plt") {
-            if va >= plt.sh_addr && va < plt.sh_addr + plt.sh_size {
+            if va >= plt.sh_addr && va < plt.sh_addr.saturating_add(plt.sh_size) {
                 return true;
             }
         }
@@ -558,11 +844,18 @@ impl Elf64 {
 
     pub fn va_to_offset(&self, va: u64) -> Option<usize> {
         for s in &self.sections {
-            if s.sh_type != 8 && s.sh_size > 0 && (s.sh_addr != 0 || s.name.starts_with(".text")) {
-                if va >= s.sh_addr && va < s.sh_addr + s.sh_size {
-                    let off = (s.sh_offset + (va - s.sh_addr)) as usize;
-                    if off < self.data.len() {
-                        return Some(off);
+            if s.sh_type != 8
+                && s.sh_size > 0
+                && (s.sh_addr != 0 || s.name.starts_with(".text"))
+                && va >= s.sh_addr
+                && va < s.sh_addr.saturating_add(s.sh_size)
+            {
+                let delta = va - s.sh_addr;
+                if let Some(foff) = s.sh_offset.checked_add(delta) {
+                    if let Ok(off) = usize::try_from(foff) {
+                        if off < self.data.len() {
+                            return Some(off);
+                        }
                     }
                 }
             }
@@ -573,13 +866,14 @@ impl Elf64 {
     pub fn offset_to_va(&self, off: usize) -> Option<u64> {
         let uoff = off as u64;
         for seg in self.program_loads() {
-            if uoff >= seg.p_offset && uoff < seg.p_offset + seg.p_filesz {
-                return Some(seg.p_vaddr + (uoff - seg.p_offset));
+            if uoff >= seg.p_offset && uoff < seg.p_offset.saturating_add(seg.p_filesz) {
+                return seg.p_vaddr.checked_add(uoff - seg.p_offset);
             }
         }
         for s in &self.sections {
-            if s.sh_type != 8 && uoff >= s.sh_offset && uoff < s.sh_offset + s.sh_size {
-                return Some(s.sh_addr + (uoff - s.sh_offset));
+            if s.sh_type != 8 && uoff >= s.sh_offset && uoff < s.sh_offset.saturating_add(s.sh_size)
+            {
+                return s.sh_addr.checked_add(uoff - s.sh_offset);
             }
         }
         None
@@ -590,7 +884,7 @@ impl Elf64 {
             return addend;
         }
         if let Some(off) = self.va_to_offset(va) {
-            if off + 8 <= self.data.len() {
+            if off.saturating_add(8) <= self.data.len() {
                 return r_u64(&self.data, off);
             }
         }
@@ -611,18 +905,26 @@ impl Elf64 {
             ptrs.push((0, init_va));
         }
         if let Some(ia) = self.section(".init_array") {
-            let cnt = (ia.sh_size / 8) as usize;
+            let max_cnt = self.data.len() / 8;
+            let cnt = usize::try_from(ia.sh_size / 8)
+                .unwrap_or(max_cnt)
+                .min(max_cnt);
             for i in 0..cnt {
-                let slot_va = ia.sh_addr + (i as u64) * 8;
+                let Some(slot_va) = ia.sh_addr.checked_add((i as u64) * 8) else {
+                    break;
+                };
                 let target = self.read_ptr_resolved(slot_va);
                 if target != 0 {
                     ptrs.push((slot_va, target));
                 }
             }
         } else if let Some((ia_va, ia_sz)) = self.dyn_init_array {
-            let cnt = (ia_sz / 8) as usize;
+            let max_cnt = self.data.len() / 8;
+            let cnt = usize::try_from(ia_sz / 8).unwrap_or(max_cnt).min(max_cnt);
             for i in 0..cnt {
-                let slot_va = ia_va + (i as u64) * 8;
+                let Some(slot_va) = ia_va.checked_add((i as u64) * 8) else {
+                    break;
+                };
                 let target = self.read_ptr_resolved(slot_va);
                 if target != 0 {
                     ptrs.push((slot_va, target));
@@ -644,6 +946,15 @@ impl Elf64 {
     }
 
     pub fn program_loads(&self) -> Vec<ProgramSeg> {
+        if let Some(base) = self.raw_base_va {
+            return vec![ProgramSeg {
+                p_vaddr: base,
+                p_offset: 0,
+                p_filesz: self.data.len() as u64,
+                p_memsz: self.data.len() as u64,
+                p_flags: 5,
+            }];
+        }
         parse_program_headers(&self.data).0
     }
 
@@ -654,12 +965,18 @@ impl Elf64 {
         let mut out = Vec::new();
         for sec in &self.sections {
             if sec.sh_type == 4 && sec.sh_entsize == 24 {
-                let cnt = (sec.sh_size / 24) as usize;
+                let Ok(sec_off) = usize::try_from(sec.sh_offset) else {
+                    continue;
+                };
+                if sec_off >= self.data.len() {
+                    continue;
+                }
+                let max_cnt = (self.data.len() - sec_off) / 24;
+                let cnt = usize::try_from(sec.sh_size / 24)
+                    .unwrap_or(max_cnt)
+                    .min(max_cnt);
                 for i in 0..cnt {
-                    let o = sec.sh_offset as usize + i * 24;
-                    if o + 24 > self.data.len() {
-                        break;
-                    }
+                    let o = sec_off + i * 24;
                     let r_offset = r_u64(&self.data, o);
                     let r_info = r_u64(&self.data, o + 8);
                     let r_addend = r_u64(&self.data, o + 16);
@@ -686,18 +1003,37 @@ impl Elf64 {
         if ds.sh_entsize < 24 || (ds.sh_link as usize) >= self.sections.len() {
             return out;
         }
-        let str_base = self.sections[ds.sh_link as usize].sh_offset as usize;
-        let count = (ds.sh_size / ds.sh_entsize) as usize;
+        let Ok(sec_off) = usize::try_from(ds.sh_offset) else {
+            return out;
+        };
+        let Ok(ent_sz) = usize::try_from(ds.sh_entsize) else {
+            return out;
+        };
+        if sec_off >= self.data.len() {
+            return out;
+        }
+        let Ok(str_base) = usize::try_from(self.sections[ds.sh_link as usize].sh_offset) else {
+            return out;
+        };
+        let max_cnt = (self.data.len() - sec_off) / ent_sz;
+        let count = usize::try_from(ds.sh_size / ds.sh_entsize)
+            .unwrap_or(max_cnt)
+            .min(max_cnt);
         out.reserve(count);
         for i in 0..count {
-            let o = ds.sh_offset as usize + i * (ds.sh_entsize as usize);
-            if o + 24 > self.data.len() {
+            let Some(o) = i.checked_mul(ent_sz).and_then(|s| sec_off.checked_add(s)) else {
+                break;
+            };
+            if o.saturating_add(24) > self.data.len() {
                 break;
             }
             let st_name = r_u32(&self.data, o) as usize;
             let st_shndx = r_u16(&self.data, o + 6);
             let st_value = r_u64(&self.data, o + 8);
-            let name = read_cstr(&self.data, str_base + st_name);
+            let name = str_base
+                .checked_add(st_name)
+                .map(|no| read_cstr(&self.data, no))
+                .unwrap_or_default();
             out.push(DynSymEntry {
                 name,
                 value: st_value,
@@ -708,31 +1044,61 @@ impl Elf64 {
     }
 }
 
-fn parse_eh_frame_records(data: &[u8], start_off: usize, end_off: usize, base_va: u64) -> Vec<FdeFunc> {
+fn parse_eh_frame_records(
+    data: &[u8],
+    start_off: usize,
+    end_off: usize,
+    base_va: u64,
+) -> Vec<FdeFunc> {
     let mut fdes = Vec::new();
     let end_off = end_off.min(data.len());
+    if start_off >= end_off {
+        return fdes;
+    }
     let mut pos = start_off;
-    while pos + 4 <= end_off {
-        let len = r_u32(data, pos) as usize;
-        if len == 0 {
+    while pos.saturating_add(4) <= end_off {
+        let len32 = r_u32(data, pos);
+        if len32 == 0 {
             break;
         }
-        let next = pos + 4 + len;
-        if next > end_off {
+        let (hdr_bytes, rec_len): (usize, usize) = if len32 == 0xFFFF_FFFF {
+            // DWARF64 extended length marker: 4-byte marker + 8-byte u64 length
+            if pos.saturating_add(12) > end_off {
+                break;
+            }
+            let Ok(l64) = usize::try_from(r_u64(data, pos + 4)) else {
+                break;
+            };
+            (12, l64)
+        } else {
+            (4, len32 as usize)
+        };
+        let Some(body_start) = pos.checked_add(hdr_bytes) else {
+            break;
+        };
+        let Some(next) = body_start.checked_add(rec_len) else {
+            break;
+        };
+        if next > end_off || next <= pos {
             break;
         }
-        let cie_id = r_u32(data, pos + 4);
-        if cie_id != 0 && pos + 16 <= next {
-            let loc_va = base_va + ((pos + 8 - start_off) as u64);
-            let rel = r_i32(data, pos + 8) as i64;
-            let range = r_u32(data, pos + 12) as u64;
-            let f_start = ((loc_va as i64) + rel) as u64;
-            if range > 0 && f_start > 0 {
-                fdes.push(FdeFunc {
-                    start: f_start,
-                    end: f_start + range,
-                    size: range,
-                });
+        if body_start.saturating_add(12) <= next {
+            let cie_id = r_u32(data, body_start);
+            if cie_id != 0 {
+                let pc_field_off = body_start + 4;
+                let loc_va = base_va.wrapping_add((pc_field_off - start_off) as u64);
+                let rel = r_i32(data, pc_field_off) as i64;
+                let range = r_u32(data, pc_field_off + 4) as u64;
+                let f_start = loc_va.wrapping_add(rel as u64);
+                if range > 0 && f_start > 0 {
+                    if let Some(f_end) = f_start.checked_add(range) {
+                        fdes.push(FdeFunc {
+                            start: f_start,
+                            end: f_end,
+                            size: range,
+                        });
+                    }
+                }
             }
         }
         pos = next;
@@ -745,8 +1111,11 @@ fn parse_eh_frame_fdes(data: &[u8], sections: &[Section]) -> Vec<FdeFunc> {
     let Some(eh) = sections.iter().find(|s| s.name == ".eh_frame") else {
         return Vec::new();
     };
-    let start_off = eh.sh_offset as usize;
-    let end_off = start_off + eh.sh_size as usize;
+    let Ok(start_off) = usize::try_from(eh.sh_offset) else {
+        return Vec::new();
+    };
+    let sz = usize::try_from(eh.sh_size).unwrap_or(data.len());
+    let end_off = start_off.saturating_add(sz).min(data.len());
     parse_eh_frame_records(data, start_off, end_off, eh.sh_addr)
 }
 
@@ -758,23 +1127,111 @@ fn parse_eh_frame_via_gnu_hdr(
     hdr_sz: usize,
     loads: &[ProgramSeg],
 ) -> Vec<FdeFunc> {
-    if hdr_sz < 12 || hdr_off + 12 > data.len() || data[hdr_off] != 1 {
+    if hdr_sz < 12 || hdr_off.saturating_add(12) > data.len() || data[hdr_off] != 1 {
         return Vec::new();
     }
     let eh_ptr_enc = data[hdr_off + 1];
-    // Standard Android NDK AArch64: DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1B)
     if eh_ptr_enc == 0x1B {
         let rel = r_i32(data, hdr_off + 4) as i64;
-        let eh_va = ((hdr_va as i64 + 4) + rel) as u64;
+        let eh_va = hdr_va.wrapping_add(4).wrapping_add(rel as u64);
         if let Some(eh_off) = va_to_off_segs(eh_va, loads, data.len()) {
-            // Find end of containing PT_LOAD segment
             let seg_end = loads
                 .iter()
-                .find(|s| eh_va >= s.p_vaddr && eh_va < s.p_vaddr + s.p_filesz)
-                .map(|s| (s.p_offset + s.p_filesz) as usize)
-                .unwrap_or(data.len());
+                .find(|s| eh_va >= s.p_vaddr && eh_va < s.p_vaddr.saturating_add(s.p_filesz))
+                .and_then(|s| s.p_offset.checked_add(s.p_filesz))
+                .and_then(|e| usize::try_from(e).ok())
+                .unwrap_or(data.len())
+                .min(data.len());
             return parse_eh_frame_records(data, eh_off, seg_end, eh_va);
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_malformed_overflow_phoff_shoff_never_panics() {
+        let mut bogus = vec![0u8; 128];
+        bogus[0..8].copy_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+        // e_phoff = u64::MAX - 8, e_shoff = u64::MAX - 4, huge phnum & shnum
+        bogus[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        bogus[40..48].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        bogus[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bogus[56..58].copy_from_slice(&65535u16.to_le_bytes());
+        bogus[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bogus[60..62].copy_from_slice(&65535u16.to_le_bytes());
+        bogus[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        let parsed = Elf64::parse(bogus).expect("overflowing offsets must degrade cleanly");
+        assert!(parsed.sections.is_empty());
+        assert!(parsed.fdes.is_empty());
+    }
+
+    #[test]
+    fn test_elf32_detection_gives_explicit_diagnostic() {
+        let mut elf32 = vec![0u8; 64];
+        elf32[0..8].copy_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0]);
+        assert!(is_elf32_binary(&elf32));
+        let err = Elf64::parse(elf32).err().expect("ELF32 must return Err");
+        assert!(err.contains("ELF32"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_from_raw_arm64_discovers_prologues_and_bl_targets() {
+        let mut raw = Vec::new();
+        // fn0 @ 0x100000: STP x29, x30, [sp, #-16]!; BL 0x100010; LDP x29, x30, [sp], #16; RET
+        raw.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
+        raw.extend_from_slice(&0x9400_0003u32.to_le_bytes()); // BL +12 -> 0x100010
+        raw.extend_from_slice(&0xA8C1_7BFDu32.to_le_bytes());
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // fn1 @ 0x100010: MOV w0, #42; RET
+        raw.extend_from_slice(&0x5280_0540u32.to_le_bytes());
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+
+        let elf = Elf64::from_raw_arm64(raw, 0x0010_0000).expect("raw arm64 ok");
+        assert!(elf.is_raw_image());
+        assert_eq!(elf.fdes.len(), 2);
+        assert_eq!(elf.fdes[0].start, 0x0010_0000);
+        assert_eq!(elf.fdes[0].end, 0x0010_0010);
+        assert_eq!(elf.fdes[1].start, 0x0010_0010);
+        assert_eq!(elf.va_to_offset(0x0010_0014), Some(20));
+    }
+
+    #[test]
+    fn test_eh_frame_dwarf64_marker_and_zero_terminator_handled_cleanly() {
+        let mut eh = Vec::new();
+        // DWARF64 12-byte length header: 0xFFFF_FFFF followed by u64 length = 4, plus 4 payload bytes
+        eh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        eh.extend_from_slice(&4u64.to_le_bytes());
+        eh.extend_from_slice(&[0u8; 4]);
+        // Zero terminator
+        eh.extend_from_slice(&0u32.to_le_bytes());
+        let fdes = parse_eh_frame_records(&eh, 0, eh.len(), 0x2000);
+        assert!(fdes.is_empty());
+    }
+
+    #[test]
+    fn test_read_cstr_va_and_offset_roundtrip() {
+        let mut ro = vec![0u8; 16];
+        ro[4..12].copy_from_slice(b"tersafe\0");
+        let elf = Elf64::synthetic_for_test(
+            ro,
+            vec![Section {
+                name: ".rodata".into(),
+                sh_type: 1,
+                sh_addr: 0x4000,
+                sh_offset: 0,
+                sh_size: 16,
+                sh_link: 0,
+                sh_entsize: 0,
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(elf.read_cstr_va(0x4004), "tersafe");
+        assert_eq!(elf.offset_to_va(4), Some(0x4004));
+    }
 }

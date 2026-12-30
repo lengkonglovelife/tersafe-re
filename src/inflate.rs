@@ -1,7 +1,10 @@
 //! Pure-Rust zero-dependency RFC 1950 (zlib) / RFC 1951 (DEFLATE) decompressor,
-//! RC4 stream cipher, and IEEE 802.3 CRC32 helper.
+//! RC4 stream cipher, IEEE 802.3 CRC32, and RFC 1950 Adler-32 helper.
 
-/// Standard RC4 stream cipher (in-place capable, returns transformed buffer).
+/// Default upper bound (256 MiB) guarding against malformed/bomb DEFLATE streams.
+pub const DEFAULT_MAX_INFLATE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Standard RC4 stream cipher (returns transformed buffer).
 pub fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
     if key.is_empty() {
         return data.to_vec();
@@ -42,6 +45,22 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Standard RFC 1950 Adler-32 checksum (`MOD_ADLER = 65521`).
+pub fn adler32_rfc1950(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in data.chunks(5552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+    (s2 << 16) | s1
 }
 
 struct BitReader<'a> {
@@ -91,8 +110,19 @@ impl<'a> BitReader<'a> {
         self.bit_cnt -= drop_bits;
     }
 
+    /// Exact number of input bytes consumed after aligning to the next byte boundary.
+    fn consumed_aligned_bytes(&self) -> usize {
+        let whole_buffered_bytes = (self.bit_cnt / 8) as usize;
+        self.byte_pos.saturating_sub(whole_buffered_bytes)
+    }
+
     fn read_aligned_bytes(&mut self, len: usize) -> Result<Vec<u8>, String> {
         self.align_byte();
+        let buffered = (self.bit_cnt / 8) as usize;
+        let avail = buffered.saturating_add(self.src.len().saturating_sub(self.byte_pos));
+        if len > avail {
+            return Err("unexpected EOF in uncompressed DEFLATE block".into());
+        }
         let mut out = Vec::with_capacity(len);
         while self.bit_cnt >= 8 && out.len() < len {
             out.push((self.bit_buf & 0xFF) as u8);
@@ -100,11 +130,13 @@ impl<'a> BitReader<'a> {
             self.bit_cnt -= 8;
         }
         let rem = len - out.len();
-        if self.byte_pos + rem > self.src.len() {
-            return Err("unexpected EOF in uncompressed DEFLATE block".into());
-        }
-        out.extend_from_slice(&self.src[self.byte_pos..self.byte_pos + rem]);
-        self.byte_pos += rem;
+        let end = self
+            .byte_pos
+            .checked_add(rem)
+            .filter(|&e| e <= self.src.len())
+            .ok_or_else(|| "unexpected EOF in uncompressed DEFLATE block".to_string())?;
+        out.extend_from_slice(&self.src[self.byte_pos..end]);
+        self.byte_pos = end;
         Ok(out)
     }
 }
@@ -122,7 +154,7 @@ impl HuffTree {
                 return Err("invalid Huffman code length > 15".into());
             }
             if l > 0 {
-                counts[l as usize] += 1;
+                counts[l as usize] = counts[l as usize].saturating_add(1);
             }
         }
         let mut offsets = [0u16; 16];
@@ -135,8 +167,10 @@ impl HuffTree {
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
                 let idx = offsets[l as usize] as usize;
-                offsets[l as usize] += 1;
-                symbols[idx] = sym as u16;
+                offsets[l as usize] = offsets[l as usize].saturating_add(1);
+                if let Some(slot) = symbols.get_mut(idx) {
+                    *slot = sym as u16;
+                }
             }
         }
         Ok(Self { counts, symbols })
@@ -166,25 +200,17 @@ impl HuffTree {
     }
 }
 
-fn fixed_trees() -> (HuffTree, HuffTree) {
-    let mut lit = vec![0u8; 288];
-    for i in 0..=143 {
-        lit[i] = 8;
-    }
-    for i in 144..=255 {
-        lit[i] = 9;
-    }
-    for i in 256..=279 {
-        lit[i] = 7;
-    }
-    for i in 280..=287 {
-        lit[i] = 8;
-    }
-    let dist = vec![5u8; 32];
-    (
-        HuffTree::from_lengths(&lit).unwrap(),
-        HuffTree::from_lengths(&dist).unwrap(),
-    )
+fn fixed_trees() -> Result<(HuffTree, HuffTree), String> {
+    let mut lit = [0u8; 288];
+    lit[0..=143].fill(8);
+    lit[144..=255].fill(9);
+    lit[256..=279].fill(7);
+    lit[280..=287].fill(8);
+    let dist = [5u8; 32];
+    Ok((
+        HuffTree::from_lengths(&lit)?,
+        HuffTree::from_lengths(&dist)?,
+    ))
 }
 
 fn decode_dynamic_trees(br: &mut BitReader<'_>) -> Result<(HuffTree, HuffTree), String> {
@@ -195,18 +221,20 @@ fn decode_dynamic_trees(br: &mut BitReader<'_>) -> Result<(HuffTree, HuffTree), 
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
     let mut cl_lens = [0u8; 19];
-    for i in 0..hclen {
-        cl_lens[ORDER[i]] = br.read_bits(3)? as u8;
+    for &ord in ORDER.iter().take(hclen) {
+        cl_lens[ord] = br.read_bits(3)? as u8;
     }
     let cl_tree = HuffTree::from_lengths(&cl_lens)?;
     let total = hlit + hdist;
-    let mut lens = Vec::with_capacity(total);
+    let mut lens = Vec::with_capacity(total.min(320));
     while lens.len() < total {
         let sym = cl_tree.decode(br)?;
         match sym {
             0..=15 => lens.push(sym as u8),
             16 => {
-                let prev = *lens.last().ok_or("repeat code 16 with no previous length")?;
+                let prev = *lens
+                    .last()
+                    .ok_or("repeat code 16 with no previous length")?;
                 let rep = (br.read_bits(2)? as usize) + 3;
                 for _ in 0..rep {
                     lens.push(prev);
@@ -236,8 +264,7 @@ fn decode_dynamic_trees(br: &mut BitReader<'_>) -> Result<(HuffTree, HuffTree), 
     Ok((lit_tree, dist_tree))
 }
 
-/// Decompress raw RFC 1951 DEFLATE stream.
-pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate_raw_inner(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -267,25 +294,43 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
                 if len != !nlen {
                     return Err("DEFLATE stored block LEN/NLEN mismatch".into());
                 }
+                if out.len().saturating_add(len as usize) > max_out {
+                    return Err(format!(
+                        "DEFLATE stream exceeds maximum output limit ({} bytes)",
+                        max_out
+                    ));
+                }
                 let data = br.read_aligned_bytes(len as usize)?;
                 out.extend_from_slice(&data);
             }
             1 | 2 => {
                 let (lit_tree, dist_tree) = if btype == 1 {
-                    fixed_trees()
+                    fixed_trees()?
                 } else {
                     decode_dynamic_trees(&mut br)?
                 };
                 loop {
                     let sym = lit_tree.decode(&mut br)? as usize;
                     if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err(format!(
+                                "DEFLATE stream exceeds maximum output limit ({} bytes)",
+                                max_out
+                            ));
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
                     } else if sym <= 285 {
                         let li = sym - 257;
-                        let length =
-                            (LEN_BASE[li] as usize) + (br.read_bits(LEN_EXTRA[li] as u32)? as usize);
+                        let length = (LEN_BASE[li] as usize)
+                            + (br.read_bits(LEN_EXTRA[li] as u32)? as usize);
+                        if out.len().saturating_add(length) > max_out {
+                            return Err(format!(
+                                "DEFLATE stream exceeds maximum output limit ({} bytes)",
+                                max_out
+                            ));
+                        }
                         let dsym = dist_tree.decode(&mut br)? as usize;
                         if dsym >= 30 {
                             return Err("invalid distance symbol".into());
@@ -310,27 +355,60 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    Ok(out)
+    let consumed = br.consumed_aligned_bytes();
+    Ok((out, consumed))
 }
 
-/// Decompress RFC 1950 zlib-wrapped stream (verifying header & Adler-32 checksum).
+/// Decompress raw RFC 1951 DEFLATE stream with default 256 MiB output cap.
+pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_raw_with_limit(input, DEFAULT_MAX_INFLATE_BYTES)
+}
+
+/// Decompress raw RFC 1951 DEFLATE stream with explicit output byte cap.
+pub fn inflate_raw_with_limit(input: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    inflate_raw_inner(input, max_out).map(|(out, _)| out)
+}
+
+/// Decompress RFC 1950 zlib-wrapped stream (verifying CMF/FLG header & trailing big-endian Adler-32).
 pub fn zlib_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+    zlib_decompress_with_limit(input, DEFAULT_MAX_INFLATE_BYTES)
+}
+
+/// Decompress RFC 1950 zlib-wrapped stream with explicit output byte cap and Adler-32 verification.
+pub fn zlib_decompress_with_limit(input: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     if input.len() < 6 {
         return Err("zlib stream too short".into());
     }
     let cmf = input[0];
     let flg = input[1];
     if (cmf & 0x0F) != 8 {
-        return Err(format!("unsupported zlib compression method {}", cmf & 0x0F));
+        return Err(format!(
+            "unsupported zlib compression method {}",
+            cmf & 0x0F
+        ));
     }
-    if (((cmf as u16) << 8 | (flg as u16)) % 31) != 0 {
+    if !((cmf as u16) << 8 | (flg as u16)).is_multiple_of(31) {
         return Err("zlib CMF/FLG header check failed".into());
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
     if input.len() < start + 4 {
         return Err("zlib stream truncated".into());
     }
-    let out = inflate_raw(&input[start..])?;
+    let (out, consumed) = inflate_raw_inner(&input[start..], max_out)?;
+    let trailer_pos = start
+        .checked_add(consumed)
+        .ok_or_else(|| "zlib stream offset overflow".to_string())?;
+    let trailer = input
+        .get(trailer_pos..trailer_pos.saturating_add(4))
+        .ok_or_else(|| "zlib stream missing 4-byte Adler-32 trailer".to_string())?;
+    let expected_adler = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let actual_adler = adler32_rfc1950(&out);
+    if expected_adler != actual_adler {
+        return Err(format!(
+            "zlib Adler-32 checksum mismatch (expected 0x{:08x}, got 0x{:08x})",
+            expected_adler, actual_adler
+        ));
+    }
     Ok(out)
 }
 
@@ -338,28 +416,41 @@ pub fn zlib_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    const SAMPLE_ZLIB: [u8; 47] = [
+        0x78, 0x9c, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0x49, 0x2d, 0x2a, 0x4e, 0x4c, 0x4b,
+        0xd5, 0x2d, 0x4a, 0x55, 0x28, 0x28, 0x2d, 0x4a, 0x55, 0x08, 0x2a, 0x2d, 0x2e, 0x51, 0xc8,
+        0xcc, 0x4b, 0xcb, 0x49, 0x2c, 0x49, 0x55, 0x54, 0xf0, 0xa0, 0xa3, 0x1a, 0x00, 0xc2, 0x1e,
+        0x33, 0xc1,
+    ];
+
     #[test]
-    fn test_zlib_hello() {
-        let z: [u8; 47] = [
-            0x78, 0x9c, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0x49, 0x2d, 0x2a, 0x4e, 0x4c,
-            0x4b, 0xd5, 0x2d, 0x4a, 0x55, 0x28, 0x28, 0x2d, 0x4a, 0x55, 0x08, 0x2a, 0x2d, 0x2e,
-            0x51, 0xc8, 0xcc, 0x4b, 0xcb, 0x49, 0x2c, 0x49, 0x55, 0x54, 0xf0, 0xa0, 0xa3, 0x1a,
-            0x00, 0xc2, 0x1e, 0x33, 0xc1,
-        ];
-        let dec = zlib_decompress(&z).expect("zlib decompress ok");
+    fn test_zlib_hello_and_adler32_verification() {
+        let dec = zlib_decompress(&SAMPLE_ZLIB).expect("zlib decompress ok");
         assert_eq!(
             String::from_utf8(dec).unwrap(),
             "Hello tersafe-re pure Rust inflate! ".repeat(4)
         );
+
+        let mut corrupted = SAMPLE_ZLIB;
+        corrupted[46] ^= 0x01;
+        let err = zlib_decompress(&corrupted).unwrap_err();
+        assert!(err.contains("Adler-32"), "unexpected error: {}", err);
     }
 
     #[test]
-    fn test_rc4_roundtrip() {
+    fn test_inflate_output_cap_blocks_expansion_bomb() {
+        let err = zlib_decompress_with_limit(&SAMPLE_ZLIB, 32).unwrap_err();
+        assert!(err.contains("exceeds maximum output limit"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_rc4_roundtrip_and_crc32() {
         let k = b"37E9C161E2CF12DB";
         let pt = b"dex\n035\0 mutivmp payload";
         let ct = rc4_crypt(k, pt);
         assert_ne!(&ct[..], &pt[..]);
         let rt = rc4_crypt(k, &ct);
         assert_eq!(&rt[..], &pt[..]);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
 }
