@@ -205,10 +205,11 @@ pub fn find_plt_targets(elf: &Elf64) -> BTreeMap<u64, String> {
     while p + 16 <= len {
         let i0 = r_u32(&elf.data, base_off + p);
         let i1 = r_u32(&elf.data, base_off + p + 4);
+        let i2 = r_u32(&elf.data, base_off + p + 8);
         let i3 = r_u32(&elf.data, base_off + p + 12);
         if (i0 & 0x9F00_0000) == 0x9000_0000
             && (i1 & 0xFFC0_0000) == 0xF940_0000
-            && i3 == 0xD61F_0220
+            && (i3 == 0xD61F_0220 || (i2 == 0xD61F_0220 && i3 == 0xD503_201F))
         {
             let pc = start_va + p as u64;
             let immlo = ((i0 >> 29) & 3) as i64;

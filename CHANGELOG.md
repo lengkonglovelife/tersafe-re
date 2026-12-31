@@ -1,5 +1,37 @@
 # Changelog
 
+## v1.9.0
+
+### Added & Improved
+- **`*D*S*V*M*Q*B*D*` (`libtprt`-Delegated) Multi-Section TP Parasitic Unpacker, `PERM32` 512KB Block Unshuffler & Dual-`DIS12IMP` Constructor Recovery (`src/tp_unpack.rs`, `src/pipeline.rs`)**:
+  - Added pure-static seed derivation `SEED = LE32(__tpinfo.tp[8..12]) ^ CRC32(shell_app_class)` (auto-scoring `"com.ace.gshell.AceApplication"`, Manifest `Application`, and TP loader classes against the first `2048 B` AES block) for delegated `*D*S*V*M*Q*B*D*` builds without inline Base64 seed blocks (e.g., CrossFire Mobile `libil2cpp.so`).
+  - Upgraded `#U#I#N#F#P#A#F#` parsing to scan `0x12345678 .. 0x78563412` sentinel-framed section tables (`1..=12` slots) and decrypt **all** protected sections (both `.text` and `.rodata`) using exact page alignment `skip = (((rva + 0x1000) & !0xfff) - rva) + 0x1000`.
+  - Added automatic extraction of 8-nibble bijection `PERM32` (e.g., `0x65702341` -> `[6,5,7,0,2,3,4,1]`) from sibling/APK `libtprt.so`'s `"Txy*"` config table and implemented `libtprt.so` `0x1830ac` streaming `512 KB` (`8 x 64 KB`, `16 KB` window) XOR + block unshuffling plus `< 64 KB` tail XOR.
+  - Added fallback original `.init_array` recovery from secondary `BBMG311DIS12IMP` + `EEMG311DIS12IMP` tags and fixed split-stub `stub_va` (`±0x20000`) `DT_INIT` neutralization.
+- **Pure-Rust Unity IL2CPP `global-metadata.dat` Multi-Variant Static Decryptor & Auditor (`src/il2cpp_meta.rs`, `il2cpp-metadata`, `src/pipeline.rs`, GUI)**:
+  - **TP `94 43 72 12` Stride-64K + AES-16K + XOR Variant (v24 — CrossFire Mobile)**: Auto-extracts `meta_seed` (e.g., `0xd96603c0`) from `libtprt.so`'s `mmap` hook (`cmp w8, #0x94 .. #0x12 -> MOVZ/MOVK W2`), restores `0xFAB11BAF` header, and decrypts `[0x08..0x1000)` `XOR`, `[0x1000..0x5000)` `8 x 2048 B` `AES-128-CBC`, 64KB-strided 16KB `XOR` windows (`[0x11000..)`), and tail bytes with 100% monotonic `StringLiteral` verification.
+  - **`"FMN!"` v31 4-Layer Variant (Wild Rift / LOLM)**: Auto-discovers custom 16-byte Sigma, `Key2`, and dual 256-byte XOR pools (`T_str` mod `0x11D53` & `T_lit` `0x50000000 | idx`) from unpacked `libil2cpp.so` without hardcoded file offsets, decrypting `[0x08..0x28)` via 20-round DJB-ChaCha20, unshuffling 8 header fields, and restoring all C# literals and symbol strings.
+  - **Standard Plaintext v21..v31 & Monolithic Merged `libunity.so` Audit (Call of Duty Mobile)**: Audits C# images, assemblies, types, methods, literals, and symbol pools while correlating standalone `libil2cpp.so` or merged `libunity.so` (`275 MB`) `il2cpp_*` exports.
+- **Register-Independent `libtprt` 100-Handler Rolling-XOR Step Extractor (`src/tprt_strings.rs`)**:
+  - Added `ADD Wd, Wn, Wm` -> `EOR` -> `ADD/SUB` `mix_reg` dataflow tracking to support Clang register allocations using `w1` (raising CF `libtprt.so` static string recovery from `116/359` to **`359/359` (100%)** while preserving 100% parity across all prior games).
+- **7-Game Commercial Sample Roster & Desktop GUI Workbench Enhancements (`src/gui.rs`, `src/gui_html.rs`, `README.md`)**:
+  - Added friendly Chinese game grouping across all 7 tested titles (`卡拉彼丘`, `王者荣耀`, `和平精英`, `三角洲行动`, `英雄联盟手游`, `穿越火线:枪战王者`, `使命召唤手游`), expanded preset capacity from `48` to `256`, added security/engine SOs + `global-metadata.dat` discovery, and integrated `il2cpp-metadata` into GUI target probing and one-click batch tasks.
+
+## v1.8.0
+
+### Added & Improved
+- **Zero-Crate Local Desktop GUI Workbench (`src/gui.rs`, `src/gui_html.rs`, `tersafe-re gui`, Windows Double-Click Auto-Launch)**:
+  - Built a pure-Rust multi-threaded `127.0.0.1` loopback HTTP/1.1 + JSON server protected by per-session 128-bit CSRF tokens (`X-Tersafe-Token`), native Edge/Chrome `--app=` standalone desktop window launching, Windows `GetConsoleProcessList` double-click Explorer detection (preserving strict CLI usage exit semantics in terminal sessions), native Windows File/Folder pickers, Explorer reveal, and automatic local sample preset discovery.
+  - Integrated 4 interactive tabs: **ObjVM × `__ff_` × `cloud_feature` Deep Audit**, **`cloud_feature.xml` v2/v3 Pseudo-C Auditor**, **ELF64 Section Entropy / Symbols / `SVC #0` / 4-Engine Decrypted String Inspector**, and **Streaming Background Full-CLI Task Runner**.
+- **Pure-Rust `ObjVM` Inner Rolling-XOR (`0x88 / +4`) String Pool & Callsite Recovery (`src/objvm_audit.rs`, `src/detect.rs`)**:
+  - Automatically scans rebuilt `ObjVM` ELF `.rodata` for `[seed][len^seed][chk^seed][cipher...]` entries using `(~xor_acc) == chk` validation, auto-calibrates `pool_base` and `base_delta` (`0..=64`, covering both zero-offset `vm_main` pools and `+7`-header `libtprt` `timeout_looper` pools), locates the inner decryptor function, resolves `MOV W0, #offset -> BL decryptor` callsites, and feeds decrypted strings directly into `detect-scan` Strategy 4.
+- **Host `vm_ctx` (`ctx[47]` @ `+0x178`) ABI Slot Dataflow & Verified `__ff_<id>` Semantic Prototype Upgrade (`src/objvm_audit.rs`, `src/objvm.rs`)**:
+  - Detects host `CMP W1, #7` + `LDR [X0, #0x178]` `vm_ctx` slot helpers, tracks `MOV W1, #slot` constants, correlates host ACE decrypted strings and PLT targets, and layers flavor-aware (`libtersafe.so` vs `libtprt.so`) IDA 9.5 verified C prototypes onto `__ff_<id>` bridges (`__ff_163`/`__ff_164` cross-VM strategy bus, `__ff_63` raw `syscall`, `__ff_65` symbol resolver, `vm_report_data2_ext` `0x24000000` bitmap packer, etc.), emitting turnkey `*_ida9_deep_audit.py` scripts.
+- **Rebuilt `ObjVM` Behavioral Scanner, Cloud Strategy Bus & Raw Syscall Kill-Chain Auditor (`src/objvm_audit.rs`, `objvm-audit`, `src/pipeline.rs`)**:
+  - Statically identifies 12 built-in `ObjVM` scanners/tasks (`CommDatScaner` `IsEnabled`, `FridaScaner` `0x58000050` `LDR X16,#8` trampoline check, `RoDataScaner` `0xACC9725E`, `GotChecker`, `VirappScaner`, `CertScaner` `APK Sig Block 42`, `AttestScaner` `9067`, `EmulatorScaner`, `r4_attest_task`, `timeout_looper`, `vm_hb`), extracts `__ff_163`/`__ff_164` strategy switch IDs, decodes `__ff_63(215 = munmap, __ff_65("connect"), 4096)` network kill-switches & `134 = rt_sigaction`, recovers hardcoded `package_name -> ACE GameID` tables, and automatically emits deep audit artifacts during `auto-recover`.
+- **`cloud_feature.xml` (`cpfc.zip` v2 / `cpfc3.zip` v3) Extractor, `key="B"` Decoy Stripper & Host Pseudo-C Translator (`src/objvm_audit.rs`, `cloud-rules`)**:
+  - Extracts and S-Box decrypts embedded `cpfc.zip`/`cpfc3.zip` rule archives (or parses standalone XML files with unquoted numeric attributes), strips `key="B"` anti-analysis decoy elements from `match_part` denominators, computes exact `min_hits_required` under strict `(100 * hit) / valid > percent`, translates `<element type=1..10>` (including `type=9 DevCnt` -> `fstatat("/proc/self/ns/mnt").st_dev > N`) into host pseudo-C expressions, and locates 6 host complementary probes (`ksu_mtp` `prctl+mincore`, `zygisk_anonymous`, `att_dev_flash`, `cp_comm`, `cps_new`, `cps_new3`).
+
 ## v1.7.0
 
 ### Added, Hardened & Improved (16-Item Architecture Closure)

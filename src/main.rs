@@ -20,9 +20,13 @@ mod devirt;
 mod dex_audit;
 mod elf;
 mod emu;
+mod gui;
+mod gui_html;
+mod il2cpp_meta;
 mod inflate;
 mod mutivmp_lift;
 mod objvm;
+mod objvm_audit;
 mod pipeline;
 mod qimei;
 mod qjbc;
@@ -47,8 +51,11 @@ use detect::{run_detect_scan_ext, DetectOptions};
 use devirt::{devirt_single_func, find_plt_targets, profile_func, scan_vm_and_cff};
 use elf::{bind_str, shannon_entropy, type_str, Elf64, Symbol};
 use emu::{run_emu_check, run_emu_cli};
+use gui::{is_standalone_double_click_console, run_gui_server};
+use il2cpp_meta::run_il2cpp_metadata_cli;
 use mutivmp_lift::run_secsdk_unpack;
 use objvm::run_objvm_unpack_cli;
+use objvm_audit::{run_cloud_rules_cli, run_objvm_audit_cli};
 use pipeline::{run_auto_recover_full, AutoRecoverConfig};
 use qimei::{run_qimei_analyze, scan_direct_syscalls};
 use qjbc::run_qjbc_decompile_cli_ext;
@@ -141,6 +148,7 @@ fn find_static_tersafe_jni_table(elf: &Elf64) -> Option<u64> {
 
 fn subcommand_usage_line(cmd: &str) -> Option<&'static str> {
     match cmd {
+        "gui" => Some("tersafe-re gui [--host <ip>] [--port <port>] [--no-open]"),
         "info" => Some("tersafe-re info <elf|bin> [--raw-arm64] [--base-va <va>]"),
         "symbols" => Some("tersafe-re symbols <elf|bin> [--out <md>] [--raw-arm64] [--base-va <va>]"),
         "scan-vm" => Some("tersafe-re scan-vm <elf|bin> [--raw-arm64] [--base-va <va>]"),
@@ -151,8 +159,11 @@ fn subcommand_usage_line(cmd: &str) -> Option<&'static str> {
         "vm-lift" => Some("tersafe-re vm-lift [--tprt <so>] [--tprt-table <va>] [--tprt-pfn <va>] [--secsdk <so>] [--secsdk-table <va>] [--secsdk-dat <dat>] [--out <txt>]"),
         "secsdk-unpack" => Some("tersafe-re secsdk-unpack <dat|apk|apk_or_assets_dir> --out-dir <dir>"),
         "objvm-unpack" => Some("tersafe-re objvm-unpack <so> --out-dir <dir>"),
+        "objvm-audit" => Some("tersafe-re objvm-audit <so> --out-dir <dir> [--out <report.md>] [--out-json <ledger.json>]"),
+        "cloud-rules" => Some("tersafe-re cloud-rules <so|xml> [--out <report.md>] [--out-json <rules.json>]"),
         "tp-assets" => Some("tersafe-re tp-assets <apk|assets_or_apk_dir> [--apk-dir <dir>] [--out <md>] [--out-json <json>]"),
         "tp-unpack" => Some("tersafe-re tp-unpack <so|apk|apk_dir> --out-dir <dir> [--pak-obb <main.obb.png>] [--aes-key <64hex>] [--skip-large-mb <mb>] [--out <report.md>]"),
+        "il2cpp-metadata" => Some("tersafe-re il2cpp-metadata <dat|apk|apk_dir> [--il2cpp <unpacked.so>] [--tprt <libtprt.so>] [--seed <hex>] [--out-dat <restored.dat>] [--out <report.md>] [--out-json <report.json>]"),
         "qjbc-decompile" => Some("tersafe-re qjbc-decompile <qjbc|apk|dir> --out-dir <dir> [--emit-asm] [--jobs <N>] [--out <report.md>] [--out-json <json>]"),
         "apk-audit" => Some("tersafe-re apk-audit <apk|apk_dir|dex> [--out <md>] [--out-json <json>]"),
         "devirt" => Some("tersafe-re devirt <elf|bin> --va <addr> [--out <txt>] [--raw-arm64] [--base-va <va>]"),
@@ -174,10 +185,14 @@ fn subcommand_usage_line(cmd: &str) -> Option<&'static str> {
 
 fn print_usage() {
     eprintln!(
-        "tersafe-re v{} - Pure-Rust ARM64 ELF & APK Analyzer, Devirtualizer, Deobfuscator & Unicorn Emulator",
+        "tersafe-re v{} - Pure-Rust ARM64 ELF & APK Analyzer, ObjVM/cloud_feature Auditor, GUI Workbench & Unicorn Emulator",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("(zero external Rust crates, zero Python runtime dependency)");
+    eprintln!("\nDesktop GUI Workbench:");
+    if let Some(u) = subcommand_usage_line("gui") {
+        eprintln!("  {}  (or double-click tersafe-re.exe on Windows)", u);
+    }
     eprintln!("\nStatic Analysis, Unpacking & Patching Commands:");
     for cmd in [
         "info",
@@ -190,8 +205,11 @@ fn print_usage() {
         "vm-lift",
         "secsdk-unpack",
         "objvm-unpack",
+        "objvm-audit",
+        "cloud-rules",
         "tp-assets",
         "tp-unpack",
+        "il2cpp-metadata",
         "qjbc-decompile",
         "apk-audit",
         "devirt",
@@ -783,6 +801,19 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
     let rest = &args[2..];
 
     match cmd {
+        "gui" => {
+            let p =
+                parse_subcommand_args(cmd, rest, 0, &["--host", "--port"], &[], &["--no-open"])?;
+            let host = p.opt("--host");
+            let port = match p.opt_u64("--port")? {
+                Some(0) => return Err("invalid --port '0': must be in 1..=65535".to_string()),
+                Some(v) if v <= u16::MAX as u64 => Some(v as u16),
+                Some(v) => return Err(format!("invalid --port '{}': must be in 1..=65535", v)),
+                None => None,
+            };
+            let no_open = p.has_flag("--no-open");
+            return run_gui_server(host, port, no_open);
+        }
         "emu-check" => {
             let p = parse_subcommand_args(cmd, rest, 0, &["--unicorn-lib"], &[], &[])?;
             run_emu_check(p.opt("--unicorn-lib"));
@@ -845,6 +876,44 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             ensure_no_path_conflicts(&[Path::new(target)], &[("--out-dir", Path::new(out_dir))])?;
             return run_objvm_unpack_cli(target, out_dir);
         }
+        "objvm-audit" => {
+            let p = parse_subcommand_args(
+                cmd,
+                rest,
+                1,
+                &["--out-dir", "--out", "--out-json"],
+                &[],
+                &[],
+            )?;
+            let target = p.require_positional(0, "so")?;
+            let out_dir = p.require_opt("--out-dir")?;
+            let out_md = p.opt("--out");
+            let out_json = p.opt("--out-json");
+            let mut outputs = vec![("--out-dir", Path::new(out_dir))];
+            if let Some(m) = out_md {
+                outputs.push(("--out", Path::new(m)));
+            }
+            if let Some(j) = out_json {
+                outputs.push(("--out-json", Path::new(j)));
+            }
+            ensure_no_path_conflicts(&[Path::new(target)], &outputs)?;
+            return run_objvm_audit_cli(target, out_dir, out_md, out_json);
+        }
+        "cloud-rules" => {
+            let p = parse_subcommand_args(cmd, rest, 1, &["--out", "--out-json"], &[], &[])?;
+            let target = p.require_positional(0, "so|xml")?;
+            let out_md = p.opt("--out");
+            let out_json = p.opt("--out-json");
+            let mut outputs = Vec::new();
+            if let Some(m) = out_md {
+                outputs.push(("--out", Path::new(m)));
+            }
+            if let Some(j) = out_json {
+                outputs.push(("--out-json", Path::new(j)));
+            }
+            ensure_no_path_conflicts(&[Path::new(target)], &outputs)?;
+            return run_cloud_rules_cli(target, out_md, out_json);
+        }
         "tp-assets" => {
             let p = parse_subcommand_args(
                 cmd,
@@ -899,6 +968,49 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             }
             ensure_no_path_conflicts(&inputs, &outputs)?;
             return run_tp_unpack_cli(target, out_dir, pak_obb, aes_key, skip_large, rep_out);
+        }
+        "il2cpp-metadata" => {
+            let p = parse_subcommand_args(
+                cmd,
+                rest,
+                1,
+                &[
+                    "--il2cpp",
+                    "--tprt",
+                    "--seed",
+                    "--out-dat",
+                    "--out",
+                    "--out-json",
+                ],
+                &[],
+                &[],
+            )?;
+            let target = p.require_positional(0, "dat|apk|apk_dir")?;
+            let il2cpp = p.opt("--il2cpp");
+            let tprt = p.opt("--tprt");
+            let seed = p.opt_va("--seed")?;
+            let out_dat = p.opt("--out-dat");
+            let out_md = p.opt("--out");
+            let out_json = p.opt("--out-json");
+            let mut inputs = vec![Path::new(target)];
+            if let Some(ip) = il2cpp {
+                inputs.push(Path::new(ip));
+            }
+            if let Some(tp) = tprt {
+                inputs.push(Path::new(tp));
+            }
+            let mut outputs = Vec::new();
+            if let Some(od) = out_dat {
+                outputs.push(("--out-dat", Path::new(od)));
+            }
+            if let Some(om) = out_md {
+                outputs.push(("--out", Path::new(om)));
+            }
+            if let Some(oj) = out_json {
+                outputs.push(("--out-json", Path::new(oj)));
+            }
+            ensure_no_path_conflicts(&inputs, &outputs)?;
+            return run_il2cpp_metadata_cli(target, il2cpp, tprt, seed, out_dat, out_md, out_json);
         }
         "qjbc-decompile" => {
             let p = parse_subcommand_args(
@@ -1614,9 +1726,20 @@ fn run_apk_audit_cli(
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || matches!(args[1].as_str(), "help" | "-h" | "--help") {
+    if args.len() < 2 {
+        if is_standalone_double_click_console() {
+            if let Err(err) = run_gui_server(None, None, false) {
+                eprintln!("error: {}", err);
+                std::process::exit(1);
+            }
+            return;
+        }
         print_usage();
-        std::process::exit(if args.len() < 2 { 1 } else { 0 });
+        std::process::exit(1);
+    }
+    if matches!(args[1].as_str(), "help" | "-h" | "--help") {
+        print_usage();
+        std::process::exit(0);
     }
     if matches!(args[1].as_str(), "-V" | "--version" | "version") {
         println!("tersafe-re {}", env!("CARGO_PKG_VERSION"));
@@ -1644,6 +1767,7 @@ mod tests {
     #[test]
     fn test_subcommand_help_dispatch_and_usage_coverage() {
         for sub in [
+            "gui",
             "info",
             "symbols",
             "scan-vm",
@@ -1654,8 +1778,11 @@ mod tests {
             "vm-lift",
             "secsdk-unpack",
             "objvm-unpack",
+            "objvm-audit",
+            "cloud-rules",
             "tp-assets",
             "tp-unpack",
+            "il2cpp-metadata",
             "qjbc-decompile",
             "apk-audit",
             "devirt",

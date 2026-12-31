@@ -2111,7 +2111,7 @@ pub fn infer_host_ff_prototypes(
             }
         }
     }
-    out
+    crate::objvm_audit::enrich_host_ff_prototypes(elf, tables, &out)
 }
 
 /// Generate an IDAPython 9.x script for any rebuilt `*_rebuilt.so` that renames `__ff_<id>` PLT

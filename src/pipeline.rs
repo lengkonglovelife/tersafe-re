@@ -28,7 +28,7 @@ use crate::emu::{
 use crate::objvm::unpack_and_rebuild_objvm_static;
 use crate::qimei::{run_qimei_analyze, scan_direct_syscalls};
 use crate::strings::{find_all_decryptors, scan_and_decrypt_all};
-use crate::tp_unpack::try_tp_unpack_in_memory;
+use crate::tp_unpack::{extract_tprt_perm32, try_tp_unpack_in_memory_with_ctx, TpExternalContext};
 use crate::tprt_strings::{
     auto_locate_tprt_pool, decrypt_tprt_pool, format_tprt_strings_report, DEFAULT_CACHE_VA,
     DEFAULT_DISP_VA, DEFAULT_POOL_VA, DEFAULT_TABLE_VA,
@@ -399,6 +399,7 @@ struct SharedJobEnv<'a> {
     pkg_name: &'a str,
     assets_dir: Option<&'a str>,
     apk_mock_ctx: &'a ApkMockContext,
+    tp_ext_ctx: &'a TpExternalContext,
     skip_patch: bool,
     raw_arm64: bool,
     raw_base_va: u64,
@@ -432,7 +433,15 @@ fn process_one_target(item: &SoInputItem, env: &SharedJobEnv<'_>) -> TargetProce
     let mut write_errors = Vec::new();
 
     if !env.raw_arm64 {
-        if let Some(tp_sum) = try_tp_unpack_in_memory(&mut raw, &name) {
+        let disk_tp_ctx;
+        let tp_ctx = match item {
+            SoInputItem::Disk(p) if env.tp_ext_ctx.tpinfo_tp.is_none() => {
+                disk_tp_ctx = TpExternalContext::from_so_disk_path(p);
+                &disk_tp_ctx
+            }
+            _ => env.tp_ext_ctx,
+        };
+        if let Some(tp_sum) = try_tp_unpack_in_memory_with_ctx(&mut raw, &name, tp_ctx) {
             log.push_str(&format!(
                 "  TP Static Unpack: seed=0x{:08x} xor=0x{:02x} rodata=0x{:x}B dis12imp={}/{} init_array=0x{:x}({})\n",
                 tp_sum.key_seed,
@@ -697,6 +706,63 @@ fn process_one_target(item: &SoInputItem, env: &SharedJobEnv<'_>) -> TargetProce
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
+                // Emit deep ObjVM + __ff_ + cloud_feature.xml end-to-end audit artifacts
+                let flavor = crate::objvm_audit::detect_host_flavor(&elf);
+                let enriched_ff = crate::objvm_audit::enrich_host_ff_prototypes(
+                    &elf,
+                    &ov_rep.host_ff_tables,
+                    &ov_rep.ff_prototypes,
+                );
+                let mut mod_audits = Vec::new();
+                for (ri, r_so_path) in ov_rep.rebuilt_so_paths.iter().enumerate() {
+                    if let Ok(r_bytes) = fs::read(r_so_path) {
+                        if let Ok(r_elf) = Elf64::parse(r_bytes) {
+                            let m_nm = ov_rep
+                                .rebuilt
+                                .get(ri)
+                                .map(|x| x.archive_name.as_str())
+                                .unwrap_or("vm.img");
+                            let s_nm = ov_rep
+                                .rebuilt
+                                .get(ri)
+                                .map(|x| x.rebuilt_so_name.as_str())
+                                .unwrap_or("vm_rebuilt.so");
+                            mod_audits.push(crate::objvm_audit::analyze_rebuilt_objvm_module(
+                                &r_elf, m_nm, s_nm, flavor,
+                            ));
+                        }
+                    }
+                }
+                let cloud_bundles =
+                    crate::objvm_audit::extract_cloud_feature_bundles_from_so(&elf.data, &stem);
+                let host_probes = crate::objvm_audit::scan_host_complementary_probes(&elf);
+                let deep_rep = crate::objvm_audit::ObjVmDeepAuditReport {
+                    host_file_name: name.clone(),
+                    is_tprt_host: flavor == crate::objvm_audit::HostFlavor::Tprt,
+                    static_unpack: ov_rep.clone(),
+                    enriched_ff_prototypes: enriched_ff,
+                    module_audits: mod_audits,
+                    cloud_bundles,
+                    host_probes,
+                };
+                if let Err(e) = atomic_write_bytes(
+                    &objvm_sub.join(format!("{}_objvm_deep_audit_report.md", stem)),
+                    crate::objvm_audit::render_objvm_deep_audit_markdown(&deep_rep).as_bytes(),
+                ) {
+                    write_errors.push(e);
+                }
+                if let Err(e) = atomic_write_bytes(
+                    &objvm_sub.join(format!("{}_objvm_deep_audit.json", stem)),
+                    crate::objvm_audit::render_objvm_deep_audit_json(&deep_rep).as_bytes(),
+                ) {
+                    write_errors.push(e);
+                }
+                if let Err(e) = atomic_write_bytes(
+                    &objvm_sub.join(format!("{}_ida9_deep_audit.py", stem)),
+                    crate::objvm_audit::render_objvm_deep_ida9_py(&deep_rep).as_bytes(),
+                ) {
+                    write_errors.push(e);
+                }
                 let total_ff: usize = ov_rep.host_ff_tables.iter().map(|t| t.entries.len()).sum();
                 log.push_str(&format!(
                     "  ObjVM Static: rebuilt {} native SO(s) [{}], host_ff={}, protos={}, objvm_det_funcs={}, xmls={}\n",
@@ -1643,6 +1709,58 @@ pub fn execute_auto_recover_full(
             eprintln!("  [!] APK QJBC decompile error: {}", e);
             companion_warnings.push(("qjbc_decompile".into(), e));
         }
+
+        // 4. Unity IL2CPP `global-metadata.dat` static audit & offline restoration (if Unity package)
+        let restored_meta = cache_dir.join("global-metadata_restored.dat");
+        match crate::il2cpp_meta::analyze_and_restore_il2cpp_metadata(
+            target_p,
+            None,
+            None,
+            None,
+            Some(&restored_meta),
+        ) {
+            Ok(mrep) => {
+                if let Err(e) = atomic_write_bytes(
+                    &out_dir.join("il2cpp_metadata_audit.md"),
+                    crate::il2cpp_meta::render_il2cpp_meta_markdown(&mrep).as_bytes(),
+                ) {
+                    companion_warnings.push(("il2cpp_meta_md".into(), e));
+                }
+                if let Err(e) = atomic_write_bytes(
+                    &out_dir.join("il2cpp_metadata_audit.json"),
+                    crate::il2cpp_meta::render_il2cpp_meta_json(&mrep).as_bytes(),
+                ) {
+                    companion_warnings.push(("il2cpp_meta_json".into(), e));
+                }
+            }
+            Err(e) if e.contains("no global-metadata.dat found") => {}
+            Err(e) => companion_warnings.push(("il2cpp_metadata".into(), e)),
+        }
+    }
+
+    let mut tp_ext_ctx = TpExternalContext {
+        tpinfo_tp: apk_mock_ctx
+            .extra_vfs_assets
+            .get("assets/__tpinfo.tp")
+            .cloned(),
+        perm32: None,
+        shell_app_class: apk_info.as_ref().and_then(|i| i.application_class.clone()),
+    };
+    if tp_ext_ctx.tpinfo_tp.is_none() {
+        if let Some(ref adir) = inferred_assets_dir {
+            let tp_p = adir.join("__tpinfo.tp");
+            if tp_p.is_file() {
+                tp_ext_ctx.tpinfo_tp = fs::read(tp_p).ok();
+            }
+        }
+    }
+    for it in &inputs {
+        if it.file_name() == "libtprt.so" {
+            if let Ok(tb) = it.load_bytes() {
+                tp_ext_ctx.perm32 = extract_tprt_perm32(&tb);
+            }
+            break;
+        }
     }
 
     let worker_cnt = cfg
@@ -1683,6 +1801,7 @@ pub fn execute_auto_recover_full(
         pkg_name: &effective_pkg,
         assets_dir: assets_dir_str.as_deref(),
         apk_mock_ctx: &apk_mock_ctx,
+        tp_ext_ctx: &tp_ext_ctx,
         skip_patch: cfg.skip_patch,
         raw_arm64: cfg.raw_arm64,
         raw_base_va: cfg.raw_base_va,

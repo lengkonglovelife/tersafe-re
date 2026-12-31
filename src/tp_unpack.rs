@@ -10,11 +10,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const TP_STUB_MAGIC: &[u8; 16] = b"#U#I#N#F#P#A#F#\0";
+const TAG_DSVMQBD: &[u8; 16] = b"*D*S*V*M*Q*B*D*\0";
 const TAG_DIS12IMP: &[u8; 16] = b"BBMG311DIS12IMP\0";
+const TAG_END_DIS12IMP: &[u8; 16] = b"EEMG311DIS12IMP\0";
 const TAG_ENC12IAI: &[u8; 16] = b"BBMG311ENC12IAI\0";
 const TAG_OAE920: &[u8; 16] = b"OAE920BBZR0K91FU";
 
-const TP_AES_CBC_IV: [u8; 16] = [
+pub const TP_AES_CBC_IV: [u8; 16] = [
     0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
 ];
 
@@ -287,6 +289,9 @@ pub struct TpUnpackSummary {
     pub repaired_e_ident: bool,
     pub key_seed: u32,
     pub xor_key: u8,
+    pub encrypted_sections: usize,
+    pub text_decrypted_size: u32,
+    pub perm32: u32,
     pub rodata_rva: u32,
     pub rodata_size: u32,
     pub rodata_mode: u32,
@@ -298,6 +303,178 @@ pub struct TpUnpackSummary {
     pub orig_init_array_count: u32,
     pub oae920_restored: bool,
     pub output_path: Option<String>,
+}
+
+/// Optional companion package context for `*D*S*V*M*Q*B*D*` (`libtprt`-delegated) TP builds
+/// where the 32-bit key seed is `LE32(__tpinfo.tp[8..12]) ^ CRC32(shell_app_class)` and the
+/// 512 KB 8-block nibble permutation `PERM32` is stored in `libtprt.so`'s `"Txy*"` config table.
+#[derive(Debug, Clone, Default)]
+pub struct TpExternalContext {
+    pub tpinfo_tp: Option<Vec<u8>>,
+    pub perm32: Option<u32>,
+    pub shell_app_class: Option<String>,
+}
+
+impl TpExternalContext {
+    pub fn from_so_disk_path(so_path: &Path) -> Self {
+        let mut ctx = Self::default();
+        let Some(lib_dir) = so_path.parent() else {
+            return ctx;
+        };
+        let tprt_p = lib_dir.join("libtprt.so");
+        if tprt_p.is_file() {
+            if let Ok(tb) = fs::read(&tprt_p) {
+                ctx.perm32 = extract_tprt_perm32(&tb);
+            }
+        }
+        let apk_root_opt = lib_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .filter(|r| r.join("assets").is_dir())
+            .or_else(|| lib_dir.parent().filter(|r| r.join("assets").is_dir()));
+        if let Some(root) = apk_root_opt {
+            let tp_p = root.join("assets").join("__tpinfo.tp");
+            if tp_p.is_file() {
+                ctx.tpinfo_tp = fs::read(&tp_p).ok();
+            }
+            if let Some(mf) = crate::axml::inspect_apk_target(root) {
+                ctx.shell_app_class = mf.application_class;
+            }
+        }
+        ctx
+    }
+}
+
+/// Extract the 32-bit 8-block nibble permutation (`PERM32`, e.g. `0x65702341` -> `[6,5,7,0,2,3,4,1]`)
+/// from `libtprt.so`'s `"Txy*"` static configuration block (`+0x00 == b"Txy*"`, `+0x60 == perm32`, `+0x64 == 0xFFFF_FFFF`).
+pub fn extract_tprt_perm32(tprt_bytes: &[u8]) -> Option<u32> {
+    if tprt_bytes.len() < 0x70 {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos + 0x68 <= tprt_bytes.len() {
+        let Some(rel) = tprt_bytes[pos..].windows(4).position(|w| w == b"Txy*") else {
+            break;
+        };
+        let base = pos + rel;
+        pos = base + 4;
+        if base + 0x68 > tprt_bytes.len() {
+            break;
+        }
+        let cand = r_u32(tprt_bytes, base + 0x60);
+        let mask_after = r_u32(tprt_bytes, base + 0x64);
+        if cand != 0 && mask_after == 0xFFFF_FFFF && decode_perm32_bijection(cand).is_some() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn decode_perm32_bijection(perm32: u32) -> Option<[usize; 8]> {
+    if perm32 == 0 {
+        return None;
+    }
+    let mut nibbles = [0usize; 8];
+    let mut seen = 0u8;
+    for (k, slot) in nibbles.iter_mut().enumerate() {
+        let shift = 28 - (k * 4);
+        let nib = ((perm32 >> shift) & 0xF) as usize;
+        if nib >= 8 {
+            return None;
+        }
+        let bit = 1u8 << nib;
+        if (seen & bit) != 0 {
+            return None;
+        }
+        seen |= bit;
+        *slot = nib;
+    }
+    if seen == 0xFF {
+        Some(nibbles)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TpEncryptedSectionSlot {
+    name: String,
+    rva: u32,
+    off_field: u64,
+    size: u32,
+}
+
+fn parse_uinf_section_table(
+    stub_buf: &[u8],
+    uinf_off: usize,
+) -> Option<(Vec<TpEncryptedSectionSlot>, u32, u8)> {
+    if uinf_off + 0x50 > stub_buf.len() {
+        return None;
+    }
+    // Locate end sentinel `0x78563412` (`12 34 56 78` bytes) on any 4-byte boundary within `+0x40..+0x260`
+    // (`+0x170` in CF, `+0x190` in DFM, `+0x1b0` in LOLM/COD).
+    let max_scan = (uinf_off + 0x260).min(stub_buf.len().saturating_sub(16));
+    let mut sent_off = None;
+    let mut cur = uinf_off + 0x40;
+    while cur <= max_scan {
+        if r_u32(stub_buf, cur) == 0x7856_3412 {
+            let cm = r_u32(stub_buf, cur + 8);
+            if matches!(cm, 0..=4) {
+                sent_off = Some(cur);
+                break;
+            }
+        }
+        cur += 4;
+    }
+    let s_off = if let Some(found) = sent_off {
+        found
+    } else {
+        let mut fallback = None;
+        for m_rel in [0x198usize, 0x1b8usize, 0x178usize] {
+            if uinf_off + m_rel + 5 <= stub_buf.len() {
+                let cm = r_u32(stub_buf, uinf_off + m_rel);
+                let cf = stub_buf[uinf_off + m_rel + 4];
+                if matches!(cm, 1 | 2) && (cf & 2) != 0 {
+                    fallback = Some(uinf_off + m_rel - 8);
+                    break;
+                }
+            }
+        }
+        fallback?
+    };
+
+    let enc_mode = r_u32(stub_buf, s_off + 8);
+    let enc_flags = stub_buf[s_off + 12];
+
+    let stride = if uinf_off + 0x14 + 0x38 <= s_off
+        && stub_buf[uinf_off + 0x14 + 0x2c] != b'.'
+        && stub_buf[uinf_off + 0x14 + 0x30] == b'.'
+    {
+        0x30usize
+    } else {
+        0x2cusize
+    };
+
+    let mut slots = Vec::new();
+    let mut base = uinf_off + 0x14;
+    while base + 28 <= s_off && slots.len() < 12 {
+        let raw_nm = &stub_buf[base..base + 16];
+        let nm_end = raw_nm.iter().position(|&b| b == 0).unwrap_or(16);
+        let name = String::from_utf8_lossy(&raw_nm[..nm_end]).into_owned();
+        let rva = r_u32(stub_buf, base + 16);
+        let off_field = r_u32(stub_buf, base + 20) as u64;
+        let size = r_u32(stub_buf, base + 24);
+        if rva != 0 && size != 0 {
+            slots.push(TpEncryptedSectionSlot {
+                name,
+                rva,
+                off_field,
+                size,
+            });
+        }
+        base += stride;
+    }
+    Some((slots, enc_mode, enc_flags))
 }
 
 #[derive(Debug, Clone)]
@@ -396,10 +573,10 @@ fn probe_tp_metadata<R: Read + Seek>(
         pos += 16;
     }
 
-    // Scan PT_LOAD segments for the TP parasitic stub signature (`#U#I#N#F#P#A#F#\0` @ +0x3600 or `BBMG311DIS12IMP\0` @ +0x3f00)
+    // Scan PT_LOAD segments for the TP parasitic stub signature (`#U#I#N#F#P#A#F#\0`, `BBMG311DIS12IMP\0`, or `BBMG311ENC12IAI\0` at any offset inside the segment, covering both +0x3600 combined RX+data stubs and +0x0000 split data stubs)
     let mut found_stub: Option<(u64, u64, Vec<u8>)> = None;
     for seg in &loads {
-        if seg.filesz < 0x4200 {
+        if seg.filesz < 0x0a00 {
             continue;
         }
         let read_len = (seg.filesz.min(0x8000)) as usize;
@@ -407,9 +584,9 @@ fn probe_tp_metadata<R: Read + Seek>(
         if r.seek(SeekFrom::Start(seg.offset)).is_err() || r.read_exact(&mut sbuf).is_err() {
             continue;
         }
-        let has_uinf = read_len >= 0x3610 && &sbuf[0x3600..0x3610] == TP_STUB_MAGIC;
-        let has_dis = read_len >= 0x3f10 && &sbuf[0x3f00..0x3f10] == TAG_DIS12IMP;
-        let has_iai = read_len >= 0x4044 && &sbuf[0x4034..0x4044] == TAG_ENC12IAI;
+        let has_uinf = sbuf.windows(16).any(|w| w == TP_STUB_MAGIC);
+        let has_dis = sbuf.windows(16).any(|w| w == TAG_DIS12IMP);
+        let has_iai = sbuf.windows(16).any(|w| w == TAG_ENC12IAI);
         if has_uinf || has_dis || has_iai {
             found_stub = Some((seg.vaddr, seg.offset, sbuf));
             break;
@@ -424,7 +601,11 @@ fn probe_tp_metadata<R: Read + Seek>(
     // prefer the lowest executable (`PF_X`) `vaddr` sharing `stub_po` so `stub_va` reflects the RX entry segment.
     let stub_va = loads
         .iter()
-        .filter(|s| s.offset == stub_po && (s.flags & 1) != 0)
+        .filter(|s| {
+            (s.flags & 1) != 0
+                && s.offset >= stub_po.saturating_sub(0x20000)
+                && s.offset <= stub_po.saturating_add(0x20000)
+        })
         .map(|s| s.vaddr)
         .min()
         .unwrap_or(raw_stub_va);
@@ -442,22 +623,34 @@ fn probe_tp_metadata<R: Read + Seek>(
 }
 
 fn derive_tp_key_seed(stub_buf: &[u8]) -> Option<u32> {
-    if stub_buf.len() < 0x3800 {
-        return None;
-    }
-    let slice = &stub_buf[0x37b8..0x3800];
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    if end < 8 {
-        return None;
-    }
-    let mut dec = decode_base64_std(&slice[..end])?;
-    for b in &mut dec {
-        *b ^= 0x49;
-    }
-    if dec.len() >= 20 {
+    let uinf_off = stub_buf.windows(16).position(|w| w == TP_STUB_MAGIC)?;
+    for rel in [0x1b8usize, 0x1d8usize] {
+        let start = uinf_off.checked_add(rel)?;
+        if start + 16 > stub_buf.len() {
+            continue;
+        }
+        let max_end = (start + 0x48).min(stub_buf.len());
+        let slice = &stub_buf[start..max_end];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if end < 16 {
+            continue;
+        }
+        let Some(mut dec) = decode_base64_std(&slice[..end]) else {
+            continue;
+        };
+        if dec.len() < 20 {
+            continue;
+        }
+        // Adaptive XOR mask (`0x49` in v2024 UE4 builds, `0x45` in v2024/v2025 Unity IL2CPP split-stub builds)
+        let mask = dec[0] ^ 0x20;
+        for b in &mut dec {
+            *b ^= mask;
+        }
         let magic = u32::from_be_bytes([dec[0], dec[1], dec[2], dec[3]]);
-        if (magic & 0xfff0_0000) == 0x2020_0000 {
-            return Some(u32::from_be_bytes([dec[12], dec[13], dec[14], dec[15]]));
+        let seed = u32::from_be_bytes([dec[12], dec[13], dec[14], dec[15]]);
+        let seed_chk = u32::from_be_bytes([dec[16], dec[17], dec[18], dec[19]]);
+        if (magic & 0xfff0_0000) == 0x2020_0000 && seed_chk == seed.wrapping_add(1) {
+            return Some(seed);
         }
     }
     None
@@ -473,21 +666,179 @@ fn score_plaintext_quality(buf: &[u8]) -> usize {
     score
 }
 
+fn score_arm64_code_quality(buf: &[u8]) -> usize {
+    let mut score = 0usize;
+    for chunk in buf.chunks_exact(4) {
+        let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let op_hi = insn >> 24;
+        if matches!(
+            op_hi,
+            0x14 | 0x17
+                | 0x94
+                | 0x97
+                | 0x54
+                | 0x34..=0x37
+                | 0xb4..=0xb7
+                | 0xd6
+                | 0x90
+                | 0xb0
+                | 0xd0
+                | 0xf0
+                | 0x91
+                | 0xd1
+                | 0x11
+                | 0x51
+                | 0xa8
+                | 0xa9
+                | 0xf9
+                | 0xb9
+                | 0x39
+                | 0x79
+                | 0xaa
+                | 0x2a
+                | 0x52
+                | 0x72
+                | 0xd2
+                | 0xf2
+        ) {
+            score += 4;
+        }
+    }
+    score
+}
+
+pub fn derive_dsvmqbd_seed_from_tpinfo(
+    tpinfo_tp: &[u8],
+    explicit_app_class: Option<&str>,
+    sample_cipher_2k: Option<(&[u8], bool)>,
+) -> Option<u32> {
+    if tpinfo_tp.len() < 12 {
+        return None;
+    }
+    let tp_u2 = r_u32(tpinfo_tp, 8);
+    let mut candidates = vec!["com.ace.gshell.AceApplication"];
+    if let Some(cls) = explicit_app_class {
+        if !cls.is_empty() && !candidates.contains(&cls) {
+            candidates.push(cls);
+        }
+    }
+    for fallback in [
+        "com.tencent.tp.TssApplication",
+        "com.tencent.tersafe2.TPApplication",
+    ] {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+
+    if let Some((ct2k, is_code)) = sample_cipher_2k {
+        if ct2k.len() >= 2048 {
+            let mut best_seed = None;
+            let mut best_score = 0usize;
+            for cls in &candidates {
+                let seed = tp_u2 ^ crate::inflate::crc32_ieee(cls.as_bytes());
+                let k_str = format!("{:08x}{:08x}", seed, seed);
+                let mut k16 = [0u8; 16];
+                k16.copy_from_slice(k_str.as_bytes());
+                let aes = PureAes::new_128(&k16);
+                let mut test = ct2k[..2048].to_vec();
+                aes.decrypt_cbc(&mut test, &TP_AES_CBC_IV);
+                let sc = if is_code {
+                    score_arm64_code_quality(&test)
+                } else {
+                    score_plaintext_quality(&test)
+                };
+                if sc > best_score {
+                    best_score = sc;
+                    best_seed = Some(seed);
+                }
+            }
+            if best_seed.is_some() {
+                return best_seed;
+            }
+        }
+    }
+
+    let default_crc = crate::inflate::crc32_ieee(b"com.ace.gshell.AceApplication");
+    Some(tp_u2 ^ default_crc)
+}
+
+fn find_second_dis12imp_init_array(stub_buf: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 0usize;
+    while pos + 40 <= stub_buf.len() {
+        let rel = stub_buf[pos..]
+            .windows(16)
+            .position(|w| w == TAG_DIS12IMP)?;
+        let off = pos + rel;
+        pos = off + 16;
+        if off + 40 <= stub_buf.len() && &stub_buf[off + 24..off + 40] == TAG_END_DIS12IMP {
+            let rva = r_u32(stub_buf, off + 16);
+            let cnt = r_u32(stub_buf, off + 20);
+            if rva != 0 && cnt != 0 && cnt < 0x10_0000 {
+                return Some((rva, cnt));
+            }
+        }
+    }
+    None
+}
+
 /// Apply all TP parasitic restorations in-place on any `Read + Write + Seek` stream.
 fn apply_tp_unpack_stream<F: Read + Write + Seek>(
     f: &mut F,
     file_len: u64,
     file_name: &str,
     meta: &ParsedTpMeta,
+    ext_ctx: &TpExternalContext,
 ) -> Result<TpUnpackSummary, String> {
-    // 1. Repair e_ident[4..8] = [ELFCLASS64=2, ELFDATA2LSB=1, EV_CURRENT=1, ELFOSABI_NONE=0]
     if meta.e_ident_tampered {
         f.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
         f.write_all(&[2, 1, 1, 0]).map_err(|e| e.to_string())?;
     }
 
-    // 2. Derive 32-bit key seed & single-byte XOR key
-    let seed_opt = derive_tp_key_seed(&meta.stub_buf);
+    let is_dsvmqbd = meta.stub_buf.windows(16).any(|w| w == TAG_DSVMQBD);
+    let perm32 = if is_dsvmqbd {
+        ext_ctx.perm32.unwrap_or(0)
+    } else {
+        0
+    };
+    let perm_nibbles = decode_perm32_bijection(perm32);
+
+    let parsed_uinf = meta
+        .stub_buf
+        .windows(16)
+        .position(|w| w == TP_STUB_MAGIC)
+        .and_then(|uoff| parse_uinf_section_table(&meta.stub_buf, uoff));
+
+    let mut seed_opt = derive_tp_key_seed(&meta.stub_buf);
+    if seed_opt.is_none() && is_dsvmqbd {
+        if let Some(ref tp_bytes) = ext_ctx.tpinfo_tp {
+            let mut sample_2k_buf = [0u8; 2048];
+            let mut sample_opt: Option<(&[u8], bool)> = None;
+            if let Some((ref slots, enc_mode, enc_flags)) = parsed_uinf {
+                if (enc_flags & 2) != 0 && matches!(enc_mode, 1 | 2) {
+                    if let Some(first) = slots.first() {
+                        let sec_off = meta.va_to_off(first.rva as u64).unwrap_or(first.off_field);
+                        let skip =
+                            (((first.rva as u64 + 0x1000) & !0xfff) - (first.rva as u64)) + 0x1000;
+                        if first.size >= 0x10_0000
+                            && sec_off + skip + 2048 <= file_len
+                            && f.seek(SeekFrom::Start(sec_off + skip)).is_ok()
+                            && f.read_exact(&mut sample_2k_buf).is_ok()
+                        {
+                            let is_code = first.name.contains("text");
+                            sample_opt = Some((&sample_2k_buf, is_code));
+                        }
+                    }
+                }
+            }
+            seed_opt = derive_dsvmqbd_seed_from_tpinfo(
+                tp_bytes,
+                ext_ctx.shell_app_class.as_deref(),
+                sample_opt,
+            );
+        }
+    }
+
     let mut key_seed = seed_opt.unwrap_or(0);
     let mut xor_key = if key_seed != 0 {
         let k = ((key_seed >> 16) & 0xff) as u8;
@@ -500,35 +851,43 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
         0
     };
 
-    // 3. Decrypt encrypted `.rodata` (if enabled in `stub_po + 0x3614` & `stub_po + 0x379c`)
+    let mut encrypted_sections = 0usize;
+    let mut text_decrypted_size = 0u32;
     let mut rodata_rva = 0u32;
     let mut rodata_size = 0u32;
     let mut rodata_mode = 0u32;
     let mut rodata_aes16k_decrypted = false;
 
-    if meta.stub_buf.len() >= 0x37a0 && &meta.stub_buf[0x3614..0x361b] == b".rodata" {
-        rodata_rva = r_u32(&meta.stub_buf, 0x3614 + 16);
-        let rodata_off_field = r_u32(&meta.stub_buf, 0x3614 + 20) as u64;
-        rodata_size = r_u32(&meta.stub_buf, 0x3614 + 24);
-        rodata_mode = r_u32(&meta.stub_buf, 0x3798);
-        let rodata_flags = meta.stub_buf[0x379c];
+    if let Some((slots, enc_mode, enc_flags)) = parsed_uinf {
+        rodata_mode = enc_mode;
+        for slot in &slots {
+            let is_text = slot.name.contains("text");
+            if !is_text && rodata_rva == 0 {
+                rodata_rva = slot.rva;
+                rodata_size = slot.size;
+            }
+            if (enc_flags & 2) == 0 || slot.size == 0 {
+                continue;
+            }
+            let sec_off = meta.va_to_off(slot.rva as u64).unwrap_or(slot.off_field);
+            if sec_off.saturating_add(slot.size as u64) > file_len {
+                continue;
+            }
+            encrypted_sections += 1;
+            if is_text {
+                text_decrypted_size = text_decrypted_size.saturating_add(slot.size);
+            }
 
-        let sec_off = meta
-            .va_to_off(rodata_rva as u64)
-            .unwrap_or(rodata_off_field);
+            let skip = (((slot.rva as u64 + 0x1000) & !0xfff) - (slot.rva as u64)) + 0x1000;
 
-        if (rodata_flags & 2) != 0 && rodata_size > 0 && sec_off + (rodata_size as u64) <= file_len
-        {
-            // Fallback mode frequency inference if seed was missing
-            if xor_key == 0 {
-                let sample_off = if rodata_size >= 0x10_0000 {
-                    let skip = 0x2000u64 - ((rodata_rva as u64) & 0xfff);
+            if xor_key == 0 && ((slot.size as usize) < 0x10_0000 || enc_mode == 2) {
+                let sample_off = if slot.size >= 0x10_0000 {
                     sec_off + skip + 0x4000
                 } else {
                     sec_off
                 };
                 let sample_len =
-                    ((sec_off + rodata_size as u64).saturating_sub(sample_off)).min(65536) as usize;
+                    ((sec_off + slot.size as u64).saturating_sub(sample_off)).min(65536) as usize;
                 let mut sbuf = vec![0u8; sample_len];
                 f.seek(SeekFrom::Start(sample_off))
                     .map_err(|e| e.to_string())?;
@@ -546,9 +905,8 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                 key_seed = (xor_key as u32) << 16;
             }
 
-            if (rodata_size as usize) < 0x10_0000 {
-                // < 1 MB: entire `.rodata` is single-byte XORed
-                let mut buf = vec![0u8; rodata_size as usize];
+            if (slot.size as usize) < 0x10_0000 {
+                let mut buf = vec![0u8; slot.size as usize];
                 f.seek(SeekFrom::Start(sec_off))
                     .map_err(|e| e.to_string())?;
                 f.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -558,15 +916,10 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                 f.seek(SeekFrom::Start(sec_off))
                     .map_err(|e| e.to_string())?;
                 f.write_all(&buf).map_err(|e| e.to_string())?;
-            } else if rodata_mode == 2 {
-                // >= 1 MB & mode == 2 (`sub_119CC4` -> `sub_118408`):
-                // skip = 0x2000 - (sec_rva & 0xfff) (unencrypted prefix)
-                // next 0x4000 (8 x 2048 B): AES-128-CBC with IV=TP_AES_CBC_IV and key=snprintf("%08x%08x", seed, seed)
-                // remaining bytes: single-byte XOR with xor_key
-                let skip = 0x2000u64 - ((rodata_rva as u64) & 0xfff);
+            } else if matches!(enc_mode, 1 | 2) {
                 let aes_start = sec_off + skip;
                 let xor_start = aes_start + 0x4000;
-                let sec_end = sec_off + (rodata_size as u64);
+                let sec_end = sec_off + (slot.size as u64);
 
                 if key_seed != 0 && aes_start + 0x4000 <= sec_end {
                     let mut aes_region = vec![0u8; 0x4000];
@@ -587,12 +940,18 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                     let mut test_hi = aes_region[..2048].to_vec();
                     aes_lo.decrypt_cbc(&mut test_lo, &TP_AES_CBC_IV);
                     aes_hi.decrypt_cbc(&mut test_hi, &TP_AES_CBC_IV);
-                    let chosen =
-                        if score_plaintext_quality(&test_hi) > score_plaintext_quality(&test_lo) {
+                    let chosen = if is_text {
+                        if score_arm64_code_quality(&test_hi) > score_arm64_code_quality(&test_lo) {
                             &aes_hi
                         } else {
                             &aes_lo
-                        };
+                        }
+                    } else if score_plaintext_quality(&test_hi) > score_plaintext_quality(&test_lo)
+                    {
+                        &aes_hi
+                    } else {
+                        &aes_lo
+                    };
 
                     for blk2k in aes_region.chunks_exact_mut(2048) {
                         chosen.decrypt_cbc(blk2k, &TP_AES_CBC_IV);
@@ -603,128 +962,150 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
                     rodata_aes16k_decrypted = true;
                 }
 
-                // Stream-XOR the remaining multi-megabyte `.rodata` in 4 MB chunks
-                let mut cur = xor_start;
-                let mut chunk_buf = vec![0u8; 4 * 1024 * 1024];
-                while cur < sec_end {
-                    let n = ((sec_end - cur).min(chunk_buf.len() as u64)) as usize;
-                    f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                    f.read_exact(&mut chunk_buf[..n])
-                        .map_err(|e| e.to_string())?;
-                    for b in &mut chunk_buf[..n] {
-                        *b ^= xor_key;
+                if enc_mode == 2 {
+                    let mut cur = xor_start;
+                    let mut chunk_buf = vec![0u8; 4 * 1024 * 1024];
+                    while cur < sec_end {
+                        let n = ((sec_end - cur).min(chunk_buf.len() as u64)) as usize;
+                        f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
+                        f.read_exact(&mut chunk_buf[..n])
+                            .map_err(|e| e.to_string())?;
+                        for b in &mut chunk_buf[..n] {
+                            *b ^= xor_key;
+                        }
+                        f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
+                        f.write_all(&chunk_buf[..n]).map_err(|e| e.to_string())?;
+                        cur += n as u64;
                     }
-                    f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                    f.write_all(&chunk_buf[..n]).map_err(|e| e.to_string())?;
-                    cur += n as u64;
+                } else if enc_mode == 1 && is_dsvmqbd && xor_key != 0 {
+                    let sub_start = aes_start + 0x10000;
+                    if sub_start < sec_end {
+                        unpermute_and_xor_dsvmqbd_stream(
+                            f,
+                            sub_start,
+                            sec_end - sub_start,
+                            xor_key,
+                            perm_nibbles.as_ref(),
+                        )?;
+                    }
                 }
             }
         }
     }
 
-    // 4. Restore `BBMG311DIS12IMP` displaced PLT/GOT imports (`stub_po + 0x3f00`)
+    // 4. Restore `BBMG311DIS12IMP` displaced PLT/GOT imports (dynamically located)
     let mut dis12imp_total_rela = 0usize;
     let mut dis12imp_shifted_imports = 0usize;
     let mut dis12imp_skip_count = 0usize;
 
-    if meta.stub_buf.len() >= 0x3f40 && &meta.stub_buf[0x3f00..0x3f10] == TAG_DIS12IMP {
-        let v35 = r_u32(&meta.stub_buf, 0x3eec) as u64;
-        let sym_count = r_u32(&meta.stub_buf, 0x3f00 + 16);
-        let symtab_va = (r_u32(&meta.stub_buf, 0x3f00 + 20) as u64).saturating_sub(v35);
-        let jmprel_va = r_u32(&meta.stub_buf, 0x3f00 + 24) as u64;
-        let rela_count = r_u32(&meta.stub_buf, 0x3f00 + 28) as usize;
-        let skip_count = r_u32(&meta.stub_buf, 0x3f00 + 32) as usize;
-        dis12imp_total_rela = rela_count;
-        dis12imp_skip_count = skip_count;
+    if let Some(dis_off) = meta.stub_buf.windows(16).position(|w| w == TAG_DIS12IMP) {
+        if dis_off >= 0x14 && dis_off + 0x40 <= meta.stub_buf.len() {
+            let v35 = r_u32(&meta.stub_buf, dis_off - 0x14) as u64;
+            let sym_count = r_u32(&meta.stub_buf, dis_off + 16);
+            let symtab_va = (r_u32(&meta.stub_buf, dis_off + 20) as u64).saturating_sub(v35);
+            let jmprel_va = r_u32(&meta.stub_buf, dis_off + 24) as u64;
+            let rela_count = r_u32(&meta.stub_buf, dis_off + 28) as usize;
+            let skip_count = r_u32(&meta.stub_buf, dis_off + 32) as usize;
+            dis12imp_total_rela = rela_count;
+            dis12imp_skip_count = skip_count;
 
-        let mut skip_rvas = Vec::with_capacity(skip_count.min(1024));
-        for k in 0..skip_count {
-            let off = 0x3f00 + 36 + k * 4;
-            if off + 4 <= meta.stub_buf.len() {
-                skip_rvas.push(r_u32(&meta.stub_buf, off));
-            }
-        }
-
-        if let (Some(jmprel_off), Some(symtab_off)) =
-            (meta.va_to_off(jmprel_va), meta.va_to_off(symtab_va))
-        {
-            let rela_bytes_len = rela_count * 24;
-            let sym_bytes_len = (sym_count as usize) * 24;
-            if jmprel_off + (rela_bytes_len as u64) <= file_len
-                && symtab_off + (sym_bytes_len as u64) <= file_len
-            {
-                let mut rela_buf = vec![0u8; rela_bytes_len];
-                f.seek(SeekFrom::Start(jmprel_off))
-                    .map_err(|e| e.to_string())?;
-                f.read_exact(&mut rela_buf).map_err(|e| e.to_string())?;
-
-                let mut sym_buf = vec![0u8; sym_bytes_len];
-                f.seek(SeekFrom::Start(symtab_off))
-                    .map_err(|e| e.to_string())?;
-                f.read_exact(&mut sym_buf).map_err(|e| e.to_string())?;
-
-                // Selected items: (rela_file_off, got_file_off, info_addend_16B, got_u64_8B)
-                let mut selected: Vec<(u64, u64, [u8; 16], [u8; 8])> = Vec::new();
-                for j in 0..rela_count {
-                    let rb = j * 24;
-                    let r_offset = r_u64(&rela_buf, rb);
-                    let r_info = r_u64(&rela_buf, rb + 8);
-                    if skip_rvas.contains(&(r_offset as u32)) {
-                        continue;
-                    }
-                    let r_sym = (r_info >> 32) as u32;
-                    if r_sym == 0 || r_sym >= sym_count {
-                        continue;
-                    }
-                    let sb = (r_sym as usize) * 24;
-                    let st_value = r_u64(&sym_buf, sb + 8);
-                    if st_value != 0 {
-                        continue;
-                    }
-                    if let Some(got_off) = meta.va_to_off(r_offset) {
-                        if got_off + 8 <= file_len {
-                            let mut got8 = [0u8; 8];
-                            f.seek(SeekFrom::Start(got_off))
-                                .map_err(|e| e.to_string())?;
-                            f.read_exact(&mut got8).map_err(|e| e.to_string())?;
-                            let mut ia16 = [0u8; 16];
-                            ia16.copy_from_slice(&rela_buf[rb + 8..rb + 24]);
-                            selected.push((jmprel_off + (rb as u64), got_off, ia16, got8));
-                        }
-                    }
+            let mut skip_rvas = Vec::with_capacity(skip_count.min(1024));
+            for k in 0..skip_count {
+                let off = dis_off + 36 + k * 4;
+                if off + 4 <= meta.stub_buf.len() {
+                    skip_rvas.push(r_u32(&meta.stub_buf, off));
                 }
+            }
 
-                dis12imp_shifted_imports = selected.len();
-                if selected.len() >= 2 {
-                    let m = selected.len();
-                    for idx in 0..m {
-                        let src_idx = if idx == 0 { m - 1 } else { idx - 1 };
-                        let dst_rela_off = selected[idx].0;
-                        let dst_got_off = selected[idx].1;
-                        let src_ia16 = selected[src_idx].2;
-                        let src_got8 = selected[src_idx].3;
-
-                        f.seek(SeekFrom::Start(dst_rela_off + 8))
+            if rela_count > 0 {
+                if let (Some(jmprel_off), Some(symtab_off)) =
+                    (meta.va_to_off(jmprel_va), meta.va_to_off(symtab_va))
+                {
+                    let rela_bytes_len = rela_count * 24;
+                    let sym_bytes_len = (sym_count as usize) * 24;
+                    if jmprel_off + (rela_bytes_len as u64) <= file_len
+                        && symtab_off + (sym_bytes_len as u64) <= file_len
+                    {
+                        let mut rela_buf = vec![0u8; rela_bytes_len];
+                        f.seek(SeekFrom::Start(jmprel_off))
                             .map_err(|e| e.to_string())?;
-                        f.write_all(&src_ia16).map_err(|e| e.to_string())?;
+                        f.read_exact(&mut rela_buf).map_err(|e| e.to_string())?;
 
-                        f.seek(SeekFrom::Start(dst_got_off))
+                        let mut sym_buf = vec![0u8; sym_bytes_len];
+                        f.seek(SeekFrom::Start(symtab_off))
                             .map_err(|e| e.to_string())?;
-                        f.write_all(&src_got8).map_err(|e| e.to_string())?;
+                        f.read_exact(&mut sym_buf).map_err(|e| e.to_string())?;
+
+                        let mut selected: Vec<(u64, u64, [u8; 16], [u8; 8])> = Vec::new();
+                        for j in 0..rela_count {
+                            let rb = j * 24;
+                            let r_offset = r_u64(&rela_buf, rb);
+                            let r_info = r_u64(&rela_buf, rb + 8);
+                            if skip_rvas.contains(&(r_offset as u32)) {
+                                continue;
+                            }
+                            let r_sym = (r_info >> 32) as u32;
+                            if r_sym == 0 || r_sym >= sym_count {
+                                continue;
+                            }
+                            let sb = (r_sym as usize) * 24;
+                            let st_value = r_u64(&sym_buf, sb + 8);
+                            if st_value != 0 {
+                                continue;
+                            }
+                            if let Some(got_off) = meta.va_to_off(r_offset) {
+                                if got_off + 8 <= file_len {
+                                    let mut got8 = [0u8; 8];
+                                    f.seek(SeekFrom::Start(got_off))
+                                        .map_err(|e| e.to_string())?;
+                                    f.read_exact(&mut got8).map_err(|e| e.to_string())?;
+                                    let mut ia16 = [0u8; 16];
+                                    ia16.copy_from_slice(&rela_buf[rb + 8..rb + 24]);
+                                    selected.push((jmprel_off + (rb as u64), got_off, ia16, got8));
+                                }
+                            }
+                        }
+
+                        dis12imp_shifted_imports = selected.len();
+                        if selected.len() >= 2 {
+                            let m = selected.len();
+                            for idx in 0..m {
+                                let src_idx = if idx == 0 { m - 1 } else { idx - 1 };
+                                let dst_rela_off = selected[idx].0;
+                                let dst_got_off = selected[idx].1;
+                                let src_ia16 = selected[src_idx].2;
+                                let src_got8 = selected[src_idx].3;
+
+                                f.seek(SeekFrom::Start(dst_rela_off + 8))
+                                    .map_err(|e| e.to_string())?;
+                                f.write_all(&src_ia16).map_err(|e| e.to_string())?;
+
+                                f.seek(SeekFrom::Start(dst_got_off))
+                                    .map_err(|e| e.to_string())?;
+                                f.write_all(&src_got8).map_err(|e| e.to_string())?;
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // 5. Restore `BBMG311ENC12IAI` original `.init_array` & neutralize parasitic `DT_INIT`
+    // 5. Restore `BBMG311ENC12IAI` (or dual-`BBMG311DIS12IMP` + `EEMG311DIS12IMP`) original `.init_array` & neutralize parasitic `DT_INIT`
     let mut orig_init_array_rva = 0u32;
     let mut orig_init_array_count = 0u32;
 
-    if meta.stub_buf.len() >= 0x404c && &meta.stub_buf[0x4034..0x4044] == TAG_ENC12IAI {
-        orig_init_array_rva = r_u32(&meta.stub_buf, 0x4034 + 16);
-        orig_init_array_count = r_u32(&meta.stub_buf, 0x4034 + 20);
+    if let Some(iai_off) = meta.stub_buf.windows(16).position(|w| w == TAG_ENC12IAI) {
+        if iai_off + 24 <= meta.stub_buf.len() {
+            orig_init_array_rva = r_u32(&meta.stub_buf, iai_off + 16);
+            orig_init_array_count = r_u32(&meta.stub_buf, iai_off + 20);
+        }
+    } else if let Some((rva, cnt)) = find_second_dis12imp_init_array(&meta.stub_buf) {
+        orig_init_array_rva = rva;
+        orig_init_array_count = cnt;
+    }
 
+    if orig_init_array_rva != 0 && orig_init_array_count != 0 {
         let mut dyn_buf = vec![0u8; meta.dyn_sz.min(0x10000) as usize];
         f.seek(SeekFrom::Start(meta.dyn_off))
             .map_err(|e| e.to_string())?;
@@ -736,12 +1117,10 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
             if tag == 0 {
                 break;
             }
-            if tag == 25 && orig_init_array_rva != 0 {
-                // DT_INIT_ARRAY
+            if tag == 25 {
                 dyn_buf[pos + 8..pos + 16]
                     .copy_from_slice(&(orig_init_array_rva as u64).to_le_bytes());
-            } else if tag == 27 && orig_init_array_count != 0 {
-                // DT_INIT_ARRAYSZ
+            } else if tag == 27 {
                 dyn_buf[pos + 8..pos + 16]
                     .copy_from_slice(&((orig_init_array_count as u64) * 8).to_le_bytes());
             }
@@ -752,9 +1131,6 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
         f.write_all(&dyn_buf).map_err(|e| e.to_string())?;
     }
 
-    // Neutralize parasitic DT_INIT entry into an immediate `RET` instruction (`0xd65f03c0`).
-    // Match by file-offset containment inside `[stub_po .. stub_po + stub_buf.len()]` as well as VA
-    // so overlapping multi-PT_LOAD parasitic mappings never miss `DT_INIT`.
     if meta.dt_init_va != 0 {
         if let Some(init_off) = meta.va_to_off(meta.dt_init_va) {
             let in_stub_foff = init_off >= meta.stub_po
@@ -769,26 +1145,28 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
 
     // 6. Check & restore `OAE920BBZR0K91FU` inline patch if active (`+16 == 0xE202E1BA`)
     let mut oae920_restored = false;
-    if meta.stub_buf.len() >= 0x41a0 && &meta.stub_buf[0x4060..0x4070] == TAG_OAE920 {
-        let active_magic = r_u32(&meta.stub_buf, 0x4060 + 16);
-        if active_magic == 0xE202_E1BA {
-            let orig_u16 = r_u16(&meta.stub_buf, 0x4060 + 44);
-            let patch_off1 = r_u32(&meta.stub_buf, 0x4060 + 48) as u64;
-            let patch_off2 = r_u32(&meta.stub_buf, 0x4060 + 52) as u64;
-            let patch_len2 = (r_u32(&meta.stub_buf, 0x4060 + 312) as usize).min(256);
-            if patch_off1 + 2 <= file_len {
-                f.seek(SeekFrom::Start(patch_off1))
-                    .map_err(|e| e.to_string())?;
-                f.write_all(&orig_u16.to_le_bytes())
-                    .map_err(|e| e.to_string())?;
+    if let Some(oae_off) = meta.stub_buf.windows(16).position(|w| w == TAG_OAE920) {
+        if oae_off + 320 <= meta.stub_buf.len() {
+            let active_magic = r_u32(&meta.stub_buf, oae_off + 16);
+            if active_magic == 0xE202_E1BA {
+                let orig_u16 = r_u16(&meta.stub_buf, oae_off + 44);
+                let patch_off1 = r_u32(&meta.stub_buf, oae_off + 48) as u64;
+                let patch_off2 = r_u32(&meta.stub_buf, oae_off + 52) as u64;
+                let patch_len2 = (r_u32(&meta.stub_buf, oae_off + 312) as usize).min(256);
+                if patch_off1 + 2 <= file_len {
+                    f.seek(SeekFrom::Start(patch_off1))
+                        .map_err(|e| e.to_string())?;
+                    f.write_all(&orig_u16.to_le_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                if patch_len2 > 0 && patch_off2 + (patch_len2 as u64) <= file_len {
+                    f.seek(SeekFrom::Start(patch_off2))
+                        .map_err(|e| e.to_string())?;
+                    f.write_all(&meta.stub_buf[oae_off + 56..oae_off + 56 + patch_len2])
+                        .map_err(|e| e.to_string())?;
+                }
+                oae920_restored = true;
             }
-            if patch_len2 > 0 && patch_off2 + (patch_len2 as u64) <= file_len {
-                f.seek(SeekFrom::Start(patch_off2))
-                    .map_err(|e| e.to_string())?;
-                f.write_all(&meta.stub_buf[0x4060 + 56..0x4060 + 56 + patch_len2])
-                    .map_err(|e| e.to_string())?;
-            }
-            oae920_restored = true;
         }
     }
 
@@ -801,6 +1179,9 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
         repaired_e_ident: meta.e_ident_tampered,
         key_seed,
         xor_key,
+        encrypted_sections,
+        text_decrypted_size,
+        perm32,
         rodata_rva,
         rodata_size,
         rodata_mode,
@@ -815,12 +1196,85 @@ fn apply_tp_unpack_stream<F: Read + Write + Seek>(
     })
 }
 
+pub fn unpermute_and_xor_dsvmqbd_stream<F: Read + Write + Seek>(
+    f: &mut F,
+    sub_start: u64,
+    sub_len: u64,
+    xor_key: u8,
+    nibbles_opt: Option<&[usize; 8]>,
+) -> Result<(), String> {
+    let full_64k_blocks = sub_len / 0x10000;
+    let full_512k_groups = full_64k_blocks / 8;
+
+    let mut stage_128k = vec![0u8; 8 * 0x4000];
+    for g in 0..full_512k_groups {
+        let grp_base = sub_start + g * 0x80000;
+        for k in 0..8usize {
+            let blk_off = grp_base + (k as u64) * 0x10000;
+            let dst_slice = &mut stage_128k[k * 0x4000..(k + 1) * 0x4000];
+            f.seek(SeekFrom::Start(blk_off))
+                .map_err(|e| e.to_string())?;
+            f.read_exact(dst_slice).map_err(|e| e.to_string())?;
+            for b in dst_slice {
+                *b ^= xor_key;
+            }
+        }
+        for k in 0..8usize {
+            let target_slot = nibbles_opt.map(|n| n[k]).unwrap_or(k);
+            let out_off = grp_base + (target_slot as u64) * 0x10000;
+            let src_slice = &stage_128k[k * 0x4000..(k + 1) * 0x4000];
+            f.seek(SeekFrom::Start(out_off))
+                .map_err(|e| e.to_string())?;
+            f.write_all(src_slice).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let rem_64k_start = full_512k_groups * 8;
+    let mut win_16k = vec![0u8; 0x4000];
+    for b_idx in rem_64k_start..full_64k_blocks {
+        let blk_off = sub_start + b_idx * 0x10000;
+        f.seek(SeekFrom::Start(blk_off))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut win_16k).map_err(|e| e.to_string())?;
+        for b in &mut win_16k {
+            *b ^= xor_key;
+        }
+        f.seek(SeekFrom::Start(blk_off))
+            .map_err(|e| e.to_string())?;
+        f.write_all(&win_16k).map_err(|e| e.to_string())?;
+    }
+
+    let tail_off = sub_start + full_64k_blocks * 0x10000;
+    let tail_len = (sub_len - full_64k_blocks * 0x10000) as usize;
+    if tail_len > 0 {
+        let mut tail_buf = vec![0u8; tail_len];
+        f.seek(SeekFrom::Start(tail_off))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut tail_buf).map_err(|e| e.to_string())?;
+        for b in &mut tail_buf {
+            *b ^= xor_key;
+        }
+        f.seek(SeekFrom::Start(tail_off))
+            .map_err(|e| e.to_string())?;
+        f.write_all(&tail_buf).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// In-memory pure-static TP unpack helper for `pipeline.rs` (`auto-recover`).
 pub fn try_tp_unpack_in_memory(raw: &mut Vec<u8>, file_name: &str) -> Option<TpUnpackSummary> {
+    try_tp_unpack_in_memory_with_ctx(raw, file_name, &TpExternalContext::default())
+}
+
+pub fn try_tp_unpack_in_memory_with_ctx(
+    raw: &mut Vec<u8>,
+    file_name: &str,
+    ext_ctx: &TpExternalContext,
+) -> Option<TpUnpackSummary> {
     let len = raw.len() as u64;
     let mut cur = std::io::Cursor::new(&mut *raw);
     let meta = probe_tp_metadata(&mut cur, len).ok()??;
-    apply_tp_unpack_stream(&mut cur, len, file_name, &meta).ok()
+    apply_tp_unpack_stream(&mut cur, len, file_name, &meta, ext_ctx).ok()
 }
 
 /// Streaming file-to-file pure-static TP unpacker (handles `542 MB` `libUE4.so` with <16 MB RAM).
@@ -840,6 +1294,7 @@ pub fn unpack_tp_elf_file(
         Some(m) => m,
         None => return Ok(None),
     };
+    let ext_ctx = TpExternalContext::from_so_disk_path(src_path);
 
     if let Some(out_p) = dst_path {
         let mut out_summary: Option<TpUnpackSummary> = None;
@@ -853,15 +1308,29 @@ pub fn unpack_tp_elf_file(
                 }
                 out_f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             }
-            let mut sum = apply_tp_unpack_stream(out_f, file_len, &file_name, &meta)?;
+            let mut sum = apply_tp_unpack_stream(out_f, file_len, &file_name, &meta, &ext_ctx)?;
             sum.output_path = Some(out_p.to_string_lossy().into_owned());
             out_summary = Some(sum);
             Ok(())
         })?;
         Ok(out_summary)
     } else {
-        // Metadata-only dry-run audit without copying 542 MB when output is omitted
-        let seed = derive_tp_key_seed(&meta.stub_buf).unwrap_or(0);
+        let is_dsvmqbd = meta.stub_buf.windows(16).any(|w| w == TAG_DSVMQBD);
+        let seed = derive_tp_key_seed(&meta.stub_buf)
+            .or_else(|| {
+                if is_dsvmqbd {
+                    ext_ctx.tpinfo_tp.as_deref().and_then(|tp| {
+                        derive_dsvmqbd_seed_from_tpinfo(
+                            tp,
+                            ext_ctx.shell_app_class.as_deref(),
+                            None,
+                        )
+                    })
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
         let xk = if seed != 0 {
             let k = ((seed >> 16) & 0xff) as u8;
             if k == 0 {
@@ -872,13 +1341,49 @@ pub fn unpack_tp_elf_file(
         } else {
             0
         };
-        let ro_rva = r_u32(&meta.stub_buf, 0x3614 + 16);
-        let ro_sz = r_u32(&meta.stub_buf, 0x3614 + 24);
-        let ro_mode = r_u32(&meta.stub_buf, 0x3798);
-        let rela_cnt = r_u32(&meta.stub_buf, 0x3f00 + 28) as usize;
-        let skip_cnt = r_u32(&meta.stub_buf, 0x3f00 + 32) as usize;
-        let iai_rva = r_u32(&meta.stub_buf, 0x4034 + 16);
-        let iai_cnt = r_u32(&meta.stub_buf, 0x4034 + 20);
+        let parsed = meta
+            .stub_buf
+            .windows(16)
+            .position(|w| w == TP_STUB_MAGIC)
+            .and_then(|uoff| parse_uinf_section_table(&meta.stub_buf, uoff));
+        let (enc_secs, txt_sz, ro_rva, ro_sz, ro_mode) = if let Some((slots, m, fl)) = parsed {
+            let cnt = if (fl & 2) != 0 { slots.len() } else { 0 };
+            let tsz = slots
+                .iter()
+                .filter(|s| s.name.contains("text"))
+                .map(|s| s.size)
+                .sum();
+            let ro = slots.iter().find(|s| !s.name.contains("text"));
+            (
+                cnt,
+                tsz,
+                ro.map(|s| s.rva).unwrap_or(0),
+                ro.map(|s| s.size).unwrap_or(0),
+                m,
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let (rela_cnt, skip_cnt) = meta
+            .stub_buf
+            .windows(16)
+            .position(|w| w == TAG_DIS12IMP)
+            .filter(|&o| o + 36 <= meta.stub_buf.len())
+            .map(|o| {
+                (
+                    r_u32(&meta.stub_buf, o + 28) as usize,
+                    r_u32(&meta.stub_buf, o + 32) as usize,
+                )
+            })
+            .unwrap_or((0, 0));
+        let (iai_rva, iai_cnt) = meta
+            .stub_buf
+            .windows(16)
+            .position(|w| w == TAG_ENC12IAI)
+            .filter(|&o| o + 24 <= meta.stub_buf.len())
+            .map(|o| (r_u32(&meta.stub_buf, o + 16), r_u32(&meta.stub_buf, o + 20)))
+            .or_else(|| find_second_dis12imp_init_array(&meta.stub_buf))
+            .unwrap_or((0, 0));
         Ok(Some(TpUnpackSummary {
             file_name,
             file_size: file_len,
@@ -888,6 +1393,13 @@ pub fn unpack_tp_elf_file(
             repaired_e_ident: meta.e_ident_tampered,
             key_seed: seed,
             xor_key: xk,
+            encrypted_sections: enc_secs,
+            text_decrypted_size: txt_sz,
+            perm32: if is_dsvmqbd {
+                ext_ctx.perm32.unwrap_or(0)
+            } else {
+                0
+            },
             rodata_rva: ro_rva,
             rodata_size: ro_sz,
             rodata_mode: ro_mode,
@@ -1159,8 +1671,15 @@ pub fn render_tp_unpack_report(
     md.push_str("| # | 文件名 | 大小 (B) | 寄生段 VA (`Off` / `DT_INIT`) | `e_ident`/`OAE` | `KeySeed` (`XOR`) | `.rodata` RVA (`Size` / `Mode` / `AES16K`) | `DIS12IMP` 归位导入 (`Skip`) | 恢复 `.init_array` (`Count`) | 输出文件 |\n");
     md.push_str("|---:|---|---:|---|---|---|---|---|---|---|\n");
     for (i, u) in unpacked.iter().enumerate() {
+        let perm_s = if u.perm32 != 0 {
+            format!(" / `0x{:08x}`", u.perm32)
+        } else if u.text_decrypted_size != 0 {
+            format!(" / `txt=0x{:x}`", u.text_decrypted_size)
+        } else {
+            String::new()
+        };
         md.push_str(&format!(
-            "| {} | `{}` | {} | `0x{:08x}` (`0x{:x}` / `0x{:08x}`) | `{}`/`{}` | `0x{:08x}` (`0x{:02x}`) | `0x{:08x}` (`0x{:x}` / `m{}` / `{}`) | **{}/{}** (`{}`) | `0x{:08x}` (**{}**) | {} |\n",
+            "| {} | `{}` | {} | `0x{:08x}` (`0x{:x}` / `0x{:08x}`) | `{}`/`{}` | `0x{:08x}` (`0x{:02x}`{}) | `0x{:08x}` (`0x{:x}` / `m{}` / `{}` / `{}s`) | **{}/{}** (`{}`) | `0x{:08x}` (**{}**) | {} |\n",
             i + 1,
             u.file_name,
             u.file_size,
@@ -1171,10 +1690,12 @@ pub fn render_tp_unpack_report(
             if u.oae920_restored { "fix" } else { "-" },
             u.key_seed,
             u.xor_key,
+            perm_s,
             u.rodata_rva,
             u.rodata_size,
             u.rodata_mode,
             if u.rodata_aes16k_decrypted { "YES" } else { "NO" },
+            u.encrypted_sections,
             u.dis12imp_shifted_imports,
             u.dis12imp_total_rela,
             u.dis12imp_skip_count,
@@ -1267,7 +1788,29 @@ pub fn run_tp_unpack_cli(
             candidates.push(target_p.to_path_buf());
         } else if crate::zip::is_zip_or_apk_file(target_p) {
             // Direct `.apk` / `.xapk` archive support: stream-unpack `lib/arm64-v8a/*.so` entries
+            let apk_mf = crate::axml::inspect_apk_target(target_p);
             let mut za = crate::zip::ZipArchive::open(target_p)?;
+            let mut apk_ext_ctx = TpExternalContext {
+                tpinfo_tp: None,
+                perm32: None,
+                shell_app_class: apk_mf.and_then(|m| m.application_class),
+            };
+            let tp_entry_idx = za
+                .entries()
+                .iter()
+                .position(|e| e.name == "assets/__tpinfo.tp");
+            if let Some(tidx) = tp_entry_idx {
+                apk_ext_ctx.tpinfo_tp = za.read_entry_by_index(tidx, 4096).ok();
+            }
+            let tprt_entry_idx = za
+                .entries()
+                .iter()
+                .position(|e| e.name == "lib/arm64-v8a/libtprt.so" || e.name == "libtprt.so");
+            if let Some(pidx) = tprt_entry_idx {
+                if let Ok(tb) = za.read_entry_by_index(pidx, 16 * 1024 * 1024) {
+                    apk_ext_ctx.perm32 = extract_tprt_perm32(&tb);
+                }
+            }
             let so_indices: Vec<(usize, String, u64)> = za
                 .entries()
                 .iter()
@@ -1290,7 +1833,9 @@ pub fn run_tp_unpack_cli(
                 };
                 let base_nm = ename.rsplit('/').next().unwrap_or(&ename).to_string();
                 let stem = base_nm.trim_end_matches(".so");
-                if let Some(mut sum) = try_tp_unpack_in_memory(&mut raw, &base_nm) {
+                if let Some(mut sum) =
+                    try_tp_unpack_in_memory_with_ctx(&mut raw, &base_nm, &apk_ext_ctx)
+                {
                     let dst = out_p.join(format!("{}_unpacked.so", stem));
                     crate::cli::atomic_write_bytes(&dst, &raw)?;
                     sum.output_path = Some(dst.to_string_lossy().into_owned());
@@ -1451,6 +1996,67 @@ mod tests {
         assert_eq!(
             u32::from_be_bytes([dec[12], dec[13], dec[14], dec[15]]),
             0x8b10_3fe1
+        );
+
+        // Split-stub Unity IL2CPP variant (`mask = 0x45`, `seed = 0xf050c610`, `seed_chk = 0xf050c611`)
+        let mut fake_stub = vec![0u8; 0x300];
+        fake_stub[0..16].copy_from_slice(TP_STUB_MAGIC);
+        let b64_v2 = b"ZWFNbEVFRURFRUVEtRWDVbUVg1Q=";
+        fake_stub[0x1d8..0x1d8 + b64_v2.len()].copy_from_slice(b64_v2);
+        assert_eq!(derive_tp_key_seed(&fake_stub), Some(0xf050_c610));
+    }
+
+    #[test]
+    fn test_dsvmqbd_seed_perm32_and_dual_dis12imp_unshuffling() {
+        let tpinfo = [
+            0x3c, 0x2d, 0x03, 0xe0, 0xa4, 0xfc, 0x20, 0x00, 0x0d, 0x8a, 0x02, 0xb9,
+        ];
+        assert_eq!(
+            derive_dsvmqbd_seed_from_tpinfo(&tpinfo, None, None),
+            Some(0xa250_73ee)
+        );
+
+        let mut fake_tprt = vec![0u8; 0x80];
+        fake_tprt[4..8].copy_from_slice(b"Txy*");
+        fake_tprt[4 + 0x60..4 + 0x64].copy_from_slice(&0x6570_2341u32.to_le_bytes());
+        fake_tprt[4 + 0x64..4 + 0x68].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(extract_tprt_perm32(&fake_tprt), Some(0x6570_2341));
+        let nibs = decode_perm32_bijection(0x6570_2341).expect("valid bijection");
+        assert_eq!(nibs, [6, 5, 7, 0, 2, 3, 4, 1]);
+
+        let mut plain = vec![0xAAu8; 0x80000 + 100];
+        for blk in 0..8usize {
+            for b in &mut plain[blk * 0x10000..blk * 0x10000 + 0x4000] {
+                *b = (blk as u8) + 0x11;
+            }
+        }
+        for b in &mut plain[0x80000..] {
+            *b = 0x33;
+        }
+        let mut enc = plain.clone();
+        for (k, &orig_slot) in nibs.iter().enumerate() {
+            for i in 0..0x4000 {
+                enc[k * 0x10000 + i] = plain[orig_slot * 0x10000 + i] ^ 0x50;
+            }
+        }
+        for b in &mut enc[0x80000..] {
+            *b ^= 0x50;
+        }
+        let sub_len = enc.len() as u64;
+        let mut cur = std::io::Cursor::new(&mut enc);
+        unpermute_and_xor_dsvmqbd_stream(&mut cur, 0, sub_len, 0x50, Some(&nibs))
+            .expect("unpermute ok");
+        assert_eq!(enc, plain);
+
+        let mut stub = vec![0u8; 0x80];
+        stub[0..16].copy_from_slice(TAG_DIS12IMP);
+        stub[0x30..0x40].copy_from_slice(TAG_DIS12IMP);
+        stub[0x40..0x44].copy_from_slice(&0x0cbf_87b0u32.to_le_bytes());
+        stub[0x44..0x48].copy_from_slice(&37u32.to_le_bytes());
+        stub[0x48..0x58].copy_from_slice(TAG_END_DIS12IMP);
+        assert_eq!(
+            find_second_dis12imp_init_array(&stub),
+            Some((0x0cbf_87b0, 37))
         );
     }
 }

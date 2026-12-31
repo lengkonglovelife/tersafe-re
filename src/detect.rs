@@ -809,6 +809,27 @@ pub fn scan_detection_functions(
         }
     }
 
+    // Strategy 4: Rebuilt `ObjVM` inner second-layer rolling-XOR (`0x88 / +4`) string pool
+    if mapped_str_refs == 0 {
+        let inner = crate::objvm_audit::scan_inner_objvm_xor_pool(elf);
+        if !inner.callsites.is_empty() {
+            for cs in &inner.callsites {
+                let fva = elf
+                    .find_func_by_va(cs.call_va)
+                    .map(|f| f.start)
+                    .unwrap_or(cs.func_va);
+                func_strings.entry(fva).or_default().push(cs.text.clone());
+                mapped_str_refs += 1;
+            }
+            string_source = format!(
+                "objvm_inner_xor_pool(base=0x{:06x}, {} strings, {} refs)",
+                inner.pool_base_va.unwrap_or(0),
+                inner.strings.len(),
+                inner.callsites.len()
+            );
+        }
+    }
+
     // Always supplement with `.data` single-byte XOR loop solver, Themis pool, Unicorn `.init_array` strings, and `.rodata`/`.data` refs
     let mut xor_data = decrypt_simple_data_xor_loops(elf);
     let themis_map = crate::themis::decrypt_themis_strings(elf);

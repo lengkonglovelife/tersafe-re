@@ -1,9 +1,9 @@
 [package]
 name = "tersafe-re"
-version = "1.7.0"
+version = "1.9.0"
 edition = "2021"
 rust-version = "1.87"
-description = "Pure-Rust zero-crate ARM64 ELF, raw shellcode & direct APK/AXML/DEX/QJBC analyzer, ObjVM native ELF rebuilder, TP parasitic static unpacker, cross-stack SCCP & MBA deobfuscator, IDA/Ghidra script emitter & parallel Unicorn FFI recovery pipeline"
+description = "Pure-Rust zero-crate ARM64 ELF, raw shellcode & direct APK/AXML/DEX/QJBC analyzer, ObjVM inner-XOR & __ff_ semantic auditor, cloud_feature.xml rule-to-pseudo-C engine, TP static unpacker, SCCP/MBA deobfuscator, Desktop GUI Workbench & Unicorn FFI pipeline"
 license = "MIT"
 readme = "README.md"
 keywords = ["arm64", "elf", "apk", "reverse-engineering", "devirtualization"]

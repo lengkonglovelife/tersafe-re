@@ -29,6 +29,7 @@ pub struct JniMethodEntry {
 
 pub fn arm64_syscall_name(nr: u32) -> &'static str {
     match nr {
+        5 => "setxattr",
         17 => "getcwd",
         25 => "fcntl",
         26 => "inotify_init1",
@@ -43,6 +44,7 @@ pub fn arm64_syscall_name(nr: u32) -> &'static str {
         62 => "lseek",
         63 => "read",
         64 => "write",
+        71 => "sendfile",
         78 => "readlinkat",
         79 => "newfstatat",
         80 => "fstat",
@@ -54,6 +56,7 @@ pub fn arm64_syscall_name(nr: u32) -> &'static str {
         129 => "kill",
         130 => "tkill",
         131 => "tgkill",
+        134 => "rt_sigaction",
         160 => "uname",
         167 => "prctl",
         169 => "gettimeofday",

@@ -146,36 +146,51 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
         if let Some(off) = elf.va_to_offset(hva) {
             let max_insns = 60usize.min((elf.data.len().saturating_sub(off)) / 4);
             let mut mov_consts = [None::<u64>; 32];
+            let mut mix_reg: Option<usize> = None;
             for i in 0..max_insns {
                 let insn = r_u32(&elf.data, off + i * 4);
                 if let Some((rd, _is64, val)) = decode_mov_const(insn, &mov_consts) {
                     mov_consts[rd] = Some(val);
                 }
-                // EOR (shifted reg, 32-bit/64-bit)
-                if (insn & 0x7F20_0000) == 0x4A00_0000 {
-                    xor_seen = true;
-                    // EOR wR, wR, wRm (when c_xor is loaded into a register)
+                // 32-bit ADD (shifted reg, unshifted): Wd, Wn, Wm (`prev_key + idx` into any temp register incl. `w1`)
+                if (insn & 0xFFE0_FC00) == 0x0B00_0000 {
                     let rd = (insn & 0x1F) as usize;
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let rm = ((insn >> 16) & 0x1F) as usize;
-                    if rd == rn && rd != rm && (rd == 12 || rd == 16 || rd == 17 || rd == 8) {
+                    if rd < 31 && rd != rn && rd != rm {
+                        mix_reg = Some(rd);
+                    }
+                }
+                // EOR (shifted reg, 32-bit/64-bit)
+                if (insn & 0x7F20_0000) == 0x4A00_0000 {
+                    xor_seen = true;
+                    // EOR wR, wMix, wRm (when c_xor is loaded into a register)
+                    let rd = (insn & 0x1F) as usize;
+                    let rn = ((insn >> 5) & 0x1F) as usize;
+                    let rm = ((insn >> 16) & 0x1F) as usize;
+                    let matches_mix = mix_reg == Some(rn)
+                        || (rd == rn && rd != rm && matches!(rd, 1 | 8 | 9 | 12 | 16 | 17));
+                    if rd < 31 && rd != rm && matches_mix {
                         if let Some(v) = mov_consts[rm] {
                             c_xor = (v & 0xFF) as u8;
                         } else {
                             c_xor = idx as u8;
                         }
+                        mix_reg = Some(rd);
                     }
                 }
-                // EOR (immediate) 32-bit: Wd, Wn, #bitmask (e.g. eor w12/w16/w17, wR, #imm)
+                // EOR (immediate) 32-bit: Wd, Wn, #bitmask (e.g. eor w1/w12/w16/w17, wR, #imm)
                 if (insn & 0xFF80_0000) == 0x5200_0000 {
                     let rd = (insn & 0x1F) as usize;
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let n = (insn >> 22) & 1;
                     let immr = (insn >> 16) & 0x3F;
                     let imms = (insn >> 10) & 0x3F;
-                    if rd == rn && rd < 31 {
+                    if (rd == rn || mix_reg == Some(rn)) && rd < 31 {
                         if let Some(v) = decode_bitmask_imm(0, n, immr, imms) {
+                            xor_seen = true;
                             c_xor = (v & 0xFF) as u8;
+                            mix_reg = Some(rd);
                         }
                     }
                 }
@@ -187,9 +202,10 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                     let rn = ((insn >> 5) & 0x1F) as usize;
                     let sh = ((insn >> 22) & 1) * 12;
                     let imm = ((insn >> 10) & 0xFFF) << sh;
-                    if ((rd == 8 && rn == 12) || (rd == rn && (1..=15).contains(&imm)))
-                        && (1..=255).contains(&imm)
-                    {
+                    let matches_step = mix_reg == Some(rn)
+                        || (mix_reg.is_none()
+                            && ((rd == 8 && rn == 12) || (rd == rn && (1..=15).contains(&imm))));
+                    if matches_step && (1..=255).contains(&imm) {
                         c_add = Some(imm as u8);
                         is_sub = is_sub_i;
                     }
@@ -212,7 +228,8 @@ pub fn extract_handler_steps(elf: &Elf64, tbl_va: u64) -> Vec<HandlerStep> {
                         let rn = ((insn >> 5) & 0x1F) as usize;
                         let sh = ((insn >> 22) & 1) * 12;
                         let imm = ((insn >> 10) & 0xFFF) << sh;
-                        if (rn == 12 || rn == 9 || rn == 16 || rn == 17) && (1..=255).contains(&imm)
+                        if (mix_reg == Some(rn) || matches!(rn, 1 | 9 | 12 | 16 | 17))
+                            && (1..=255).contains(&imm)
                         {
                             c_add = Some(imm as u8);
                             is_sub = is_sub_i;
@@ -1028,6 +1045,56 @@ mod tests {
         assert!(steps[0].xor_seen);
         assert_eq!(steps[0].c_xor, 0x37);
         assert_eq!(steps[0].c_add, Some(5));
+        assert!(!steps[0].is_sub);
+    }
+
+    #[test]
+    fn test_extract_handler_steps_supports_w1_mix_reg_allocation() {
+        let mut buf = vec![0u8; 0x500];
+        // CF `libtprt.so` handler shape using `w1` as `mix_reg`:
+        // ADD W1, W13, W14 (0x0B0E01A1); MOVZ W9, #0x42 (0x52800849);
+        // EOR W1, W1, W9 (0x4A090021); ADD W13, W1, #7 (0x11001C2D); B.NE +0 (0x54000001)
+        let h_insns = [
+            0x0B0E_01A1u32,
+            0x5280_0849,
+            0x4A09_0021,
+            0x1100_1C2D,
+            0x5400_0001,
+        ];
+        for (i, w) in h_insns.iter().enumerate() {
+            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for idx in 0..100usize {
+            buf[0x100 + idx * 8..0x108 + idx * 8].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let elf = Elf64::synthetic_for_test(
+            buf,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    sh_type: 1,
+                    sh_addr: 0x1000,
+                    sh_offset: 0,
+                    sh_size: 0x100,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                Section {
+                    name: ".data.rel.ro".into(),
+                    sh_type: 1,
+                    sh_addr: 0x2000,
+                    sh_offset: 0x100,
+                    sh_size: 0x380,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let steps = extract_handler_steps(&elf, 0x2000);
+        assert_eq!(steps[0].c_xor, 0x42);
+        assert_eq!(steps[0].c_add, Some(7));
         assert!(!steps[0].is_sub);
     }
 

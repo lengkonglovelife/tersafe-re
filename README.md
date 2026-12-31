@@ -1,16 +1,29 @@
 # tersafe-re
 
-`tersafe-re` 是一个面向 **Android `.apk` / `.xapk` 归档、ARM64 ELF 原生库、无头 Raw ARM64 镜像与内嵌虚拟化/字节码资产** 的 **纯 Rust 一体化** 静态分析、离线脱壳、字符串解密、反混淆、反虚拟化、QuickJS 字节码反编译、DEX↔JNI 双向绑定审计、检测功能函数扫描、IDA Pro / Ghidra 双平台脚本生成、Unicorn 动态模拟与多核自动化恢复工具。
+`tersafe-re` 是一个面向 **Android `.apk` / `.xapk` 归档、ARM64 ELF 原生库、无头 Raw ARM64 镜像与内嵌虚拟化/字节码资产** 的 **纯 Rust 一体化** 静态分析、离线脱壳、字符串解密、反混淆、反虚拟化、`ObjVM × __ff_<id> × cloud_feature.xml` 端到端深度穿透审计、QuickJS 字节码反编译、DEX↔JNI 双向绑定审计、检测功能函数扫描、IDA Pro / Ghidra 双平台脚本生成、**零依赖本地桌面 GUI 工作台**与 Unicorn 动态模拟多核自动化恢复工具。
 
 - **零外部 Rust crate 依赖**（仅使用 Rust 标准库 `std`，启用编译器级 `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unimplemented))]`，生产代码 `0` 处 `.unwrap()` / `.expect()` / `panic!()`，全文件流式原子发布）
 - **零 Python 运行时依赖**（ZIP/APK 流式直读、二进制 `AndroidManifest.xml` (AXML) 与 PKCS#7 签名解析、`classes*.dex` 审计、静态脱壳、反虚拟化重建、QuickJS 反编译、检测扫描、MBA 代数折叠与动态模拟流水线全部纯 Rust 实现）
 - **单二进制交付**，动态模拟模块在运行时按需通过原生 C FFI 加载 `libunicorn` 共享库（全回调 `catch_unwind` 隔离；静态脱壳、APK/AXML/DEX 审计、反虚拟化重建、QuickJS 反编译、字符串解密、检测扫描、IR 提升与静态补丁无需任何动态库）
 
-> 已测试游戏：王者荣耀 卡拉彼丘 和平精英 没有云下发的bin or so 的包体 所以没做云下发 后续继续继续测试更多游戏
+> 已测试游戏：王者荣耀 卡拉彼丘 和平精英 三角洲行动 英雄联盟手游 穿越火线：枪战王者 使命召唤手游（没有云下发的bin or so 的包体 所以没做云下发 后续继续继续测试更多游戏）
 
 ## 版本与变更
 
-当前版本：**`v1.7.0`**（MSRV `Rust 1.87+`，`cargo fmt --check` 零差异，`cargo clippy --all-targets -- -D warnings` 在 `deny(unwrap_used, expect_used, panic)` 下零警告，28 个纯 Rust 源文件实现 **100% 模块测试覆盖 / `74/74` 单元测试全部通过**；详见 [CHANGELOG.md](CHANGELOG.md)）。
+当前版本：**`v1.9.0`**（MSRV `Rust 1.87+`，`cargo fmt --check` 零差异，`cargo clippy --all-targets -- -D warnings` 在 `deny(unwrap_used, expect_used, panic)` 下零警告，32 个纯 Rust 源文件实现 **100% 模块测试覆盖 / `84/84` 单元测试全部通过**；详见 [CHANGELOG.md](CHANGELOG.md)）。
+
+- `v1.9.0` 新增 **跨游戏 TP `*D*S*V*M*Q*B*D*` (`libtprt` 委托型) 双段加密与 `PERM32` 半字节块置换静态脱壳器**、**Unity IL2CPP `global-metadata.dat` 三大变体（`94437212` / `FMN!` / `0xFAB11BAF`）全自动离线解密与审计引擎（`il2cpp-metadata`）**、**`libtprt` 混合寄存器无关串池提取** 与 **7 款商业游戏全量样本工作台**（32 个纯 Rust 源文件 / 31 个 CLI 子命令）：
+  1. **`*D*S*V*M*Q*B*D*` 委托型 TP 寄生壳纯静态种子推导、多段解密与 `PERM32` 512KB 半字节块逆置换（`tp_unpack.rs`）**：针对无内联 Base64 密钥块的新型委托壳（如《穿越火线：枪战王者》`libil2cpp.so`），纯静态按 `SEED = LE32(__tpinfo.tp[8..12]) ^ CRC32(shell_app_class)`（如 `com.ace.gshell.AceApplication` -> `0xa25073ee`）推导 32-bit 密钥种子；动态解析 `0x12345678 .. 0x78563412` 哨兵段表同时解密 `.text` 与 `.rodata`；自动从同包 `libtprt.so` `"Txy*"` 配置块提取 `PERM32`（如 `0x65702341` -> `[6,5,7,0,2,3,4,1]`），精确逆转每 `512 KB` (`8 x 64 KB`) 前 `16 KB` 的 `XOR + 半字节块置换` 与 `< 64 KB` 尾部异或，并支持双 `BBMG311DIS12IMP` (`EEMG311DIS12IMP`) 原始 `.init_array` 构造器恢复；
+  2. **Unity IL2CPP `global-metadata.dat` 跨游戏变体纯静态解密与审计引擎（`il2cpp_meta.rs`, `il2cpp-metadata`, `pipeline.rs`）**：统一支持三大架构——① **TP `94 43 72 12` `Stride-64K + AES-16K + XOR` (v24，如 CF)**：自动从 `libtprt.so` `mmap` Hook 提取 32-bit `meta_seed`（如 `0xd96603c0`），还原 `0xFAB11BAF` 头部、`[0x08..0x1000)` `XOR`、`[0x1000..0x5000)` `8 x 2048B AES-128-CBC`、64KB 跨步 16KB `XOR` 与尾部；② **`"FMN!"` v31 四重加密（如 LOLM）**：从脱壳 `libil2cpp.so` 零硬编码自动定位私有 16B Sigma、`Key2` 与双 256B 表 `T_str`/`T_lit`，执行 20 轮 DJB-ChaCha20、8 字段 Header 重排及全量 `StringLiteral` / C# 符号池解密；③ **标准明文 v21..v31 + 单体合包 `libunity.so` 关联审计（如 CODM 275MB `libunity.so`）**；
+  3. **`libtprt` 100-Handler 寄存器无关 `mix_reg` 数据流追踪（`tprt_strings.rs`）**：支持 Clang 将 `prev_key + idx` 分配至任意临时寄存器（如 `w1`）的编译器变体，CF `libtprt.so` 静态串池提取率由 `116/359` 提升至 **`359/359` (100%)**；
+  4. **7 款商业游戏样本清单与桌面 GUI 工作台增强（`gui.rs`, `gui_html.rs`）**：自动识别并分组展示全部 7 款实测商业游戏（卡拉彼丘、王者荣耀、和平精英、三角洲行动、英雄联盟手游、穿越火线：枪战王者、使命召唤手游）及其全部安全/引擎 SO 与 `global-metadata.dat`，新增 `il2cpp-metadata` 可视化一键解密任务。
+
+- `v1.8.0` 新增 **零依赖桌面 GUI 工作台（`tersafe-re gui` / Windows 双击直启）** 与 **`ObjVM × __ff_<id> × cloud_feature.xml` 端到端深度语义穿透引擎**（31 个纯 Rust 源文件 / 30 个 CLI 子命令）：
+  1. **`ObjVM` 内部二层滚动 XOR (`0x88 / +4`) 字符串池与调用点还原引擎（`objvm_audit.rs`, `detect.rs`）**：纯静态扫描重建 `ObjVM` ELF `.rodata` 的 `[seed][len^seed][chk^seed][cipher...]` 二层加密串池，通过 `(~xor_acc) == chk` 校验和门禁、`MOV W0, #offset -> BL decryptor` 自动定位 `pool_base` 与 `base_delta`（兼容 `0` 偏移与 `libtprt` `+7` 头部偏移），全自动还原 `vm_main` / `timeout_looper` 等模块内全部加密字符串及调用点，并作为第 4 路解密源无缝注入 `detect-scan`；
+  2. **宿主 `vm_ctx` (`ctx[47]` @ `+0x178`) ABI 槽位数据流追踪与 IDA 9.5 实证 `__ff_<id>` 语义原型库（`objvm_audit.rs`, `objvm.rs`）**：静态识别宿主 `CMP W1, #7` + `LDR [X0, #0x178]` 槽位读写辅助函数、回溯 `MOV W1, #slot`、融合宿主 ACE 串池与 PLT 引用，并内置区分 `libtersafe.so` 与 `libtprt.so` 的实证 C 函数签名库（覆盖 `__ff_163`/`__ff_164` 跨 VM 云策略总线、`__ff_63` 原始 `syscall`、`__ff_65` 符号解析、`vm_report_data2_ext` `0x24000000` 位图封包器等），一键产出可直接加载到重建 IDB 的 `*_ida9_deep_audit.py`；
+  3. **重建 `ObjVM` 12 大内建扫描器、跨 VM 云策略开关、`munmap(connect)` 断网熔断链与 `GameID` 映射静态审计（`objvm_audit.rs`, `objvm-audit`, `pipeline.rs`）**：自动识别 `CommDatScaner` (`IsEnabled` 防 Hook)、`FridaScaner`（含 `0x58000050` `LDR X16,#8` 跳板字节特征）、`RoDataScaner` (`0xACC9725E`)、`GotChecker`、`VirappScaner`、`CertScaner` (`APK Sig Block 42`)、`AttestScaner` (`9067`)、`EmulatorScaner` 等内建扫描器，提取 `__ff_163`/`__ff_164` 策略键（如 `2025091501`、`8983173`、`587539456..587539465`）、`__ff_63(215=munmap, __ff_65("connect"), 4096)` 原生断网杀链及硬编码 `package_name -> GameID` 表，并在 `auto-recover` 流水线中自动产出深度审计报告；
+  4. **`cloud_feature.xml` (`cpfc.zip` v2 / `cpfc3.zip` v3) 纯静态提取、`key="B"` 反分析诱饵剥离与宿主伪 C 规则翻译器（`objvm_audit.rs`, `cloud-rules`）**：兼容无引号数值属性 XML，自动剔除分母与命中计数之外的 `key="B"` 诱饵条目，按宿主严格大于不等式 `(100 * hit) / valid > percent` 精确计算最小触发阈值 `min_hits_required`，将 `<element type=1..10>`（含 `type=9 DevCnt` -> `fstatat("/proc/self/ns/mnt").st_dev > N`）逐条翻译为宿主等价伪 C 表达式，并自动定位宿主 6 类互补探针（`ksu_mtp` `prctl+mincore`、`zygisk_anonymous`、`att_dev_flash` 等）；
+  5. **零依赖本地桌面 GUI 工作台（`gui.rs`, `gui_html.rs`, `tersafe-re gui`）**：纯 `std::net::TcpListener` 仅绑定 `127.0.0.1` 的多线程 HTTP/JSON 服务 + 会话级 CSRF 令牌校验，支持 Windows 资源管理器双击 `tersafe-re.exe` 自动以 Edge/Chrome `--app=` 独立桌面窗口拉起、原生 Windows 文件/目录选择框与资源管理器定位、工作区样本自动发现，集成 **ObjVM 深度穿透**、**`cloud_feature.xml` 伪 C 审计**、**ELF64 & 4 引擎加密串池透视** 与 **全 CLI 异步后台任务执行器** 四大交互工作台。
 
 - `v1.7.0` 一次性完成 **四大领域 16 项架构封版升级**（28 个纯 Rust 源文件 / 27 个 CLI 子命令）：
   1. **零崩溃二进制安全、严格 FFI 契约与流式原子 I/O（`elf.rs`, `inflate.rs`, `unicorn_ffi.rs`, `emu.rs`, `cli.rs`, `tp_unpack.rs`, `objvm.rs`）**：全解析器 `checked_add`/`checked_mul` 溢出防护（含 `.eh_frame` `0xFFFF_FFFF` DWARF64 标记）与动态 `with_capacity` 上限保护；`inflate.rs` 补齐 RFC 1950 大端 **Adler-32** 完整性校验与 `256 MiB` 膨胀炸弹拦截；显式识别 **`ELF32` (`armeabi-v7a`)** 并在混编包批处理中优雅跳过；彻底清零全库最后 9 处生产 `.unwrap()` 并启用编译器 `deny(unwrap_used, expect_used, panic)` 硬门禁；显式 `--unicorn-lib <path>` 严格锁定指定路径（绝不静默回退系统库），全部 `extern "C"` Unicorn 回调包裹 `catch_unwind` + `emu_stop`；`tp-unpack` 数百 MB 级脱壳产物升级为 `atomic_write_with` 流式原子发布，`objvm` 延迟建目录杜绝空目录污染；全子命令支持 `<subcmd> -h/--help`（退出码 `0`）、POSIX `--` 分隔符与父子嵌套目录自污染拦截；
@@ -25,17 +38,21 @@
 ## 模块架构
 
 ```text
-tersafe-re v1.7.0 (Pure Rust, zero crates, zero Python, 0 prod unwrap/panic, MSRV 1.87)
+tersafe-re v1.9.0 (Pure Rust, zero crates, zero Python, 0 prod unwrap/panic, MSRV 1.87)
 └── src/
-    ├── main.rs            CLI 顶层分发、子命令 --help、--raw-arm64 加载与零分配符号报表导出
+    ├── main.rs            CLI 顶层分发、Windows 双击 GUI 直启、子命令 --help 与符号报表导出
+    ├── gui.rs             零依赖 127.0.0.1 多线程 GUI 服务端、CSRF 防护、Windows 原生文件框与异步任务池
+    ├── gui_html.rs        离线内嵌暗色桌面逆向工作台前端 (ObjVM 穿透 / 云规则伪 C / ELF 透视 / 任务台)
     ├── cli.rs             严格参数/范围解析、POSIX `--`、父子路径自污染拦截与流式原子发布器
     ├── zip.rs             零依赖 ZIP32/ZIP64 Central Directory 流式读取器 (.apk/.xapk/.zip + CRC-32)
     ├── axml.rs            Android 二进制 AXML (0x00080003) 清单、加固壳识别、PKCS#7 证书与 SHA-256
     ├── dex_audit.rs       classes*.dex ACC_NATIVE 方法解析与 Native SO Java_*/RegisterNatives 双向审计
+    ├── il2cpp_meta.rs     Unity IL2CPP global-metadata.dat 跨变体 (94437212 / FMN! / 明文) 纯静态解密与审计器
     ├── arm64.rs           AArch64 官方位域解码 (DecodeBitMasks) / 编码 / 条件求值
     ├── elf.rs             溢出加固 ELF64、ELF32 识别、无节表回退、FDE 与无头 Raw ARM64 镜像构造器
     ├── inflate.rs         零依赖 RFC 1950/1951 Zlib/DEFLATE 解压器 (含 Adler-32 & 膨胀上限)、RC4 与 CRC32
     ├── objvm.rs           腾讯 ACE ObjVM 纯静态提取、$x/$d 映射、__ff_<id> C 原型推导与原生 ELF 重编译
+    ├── objvm_audit.rs     ObjVM 二层 0x88/+4 串池、__ff_ 语义原型、12 扫描器/策略开关与 cloud_feature 伪 C 引擎
     ├── tp_unpack.rs       TP 寄生壳流式原子脱壳器 (.apk 直读)、FIPS-197 AES-128/256 与 UE4 Pak 审计器
     ├── qjbc/
     │   ├── mod.rs         QuickJS (QJBC v12) .apk/目录并发发现、3 轮 SSA Phi 零下溢 JS 反编译与 JSON 审计
@@ -83,17 +100,26 @@ cargo build --release --locked
 ./target/release/tersafe-re emu-check
 ```
 
-## CLI 命令参考（27 个子命令）
+## CLI 命令参考（31 个子命令 + 桌面 GUI 工作台）
 
 所有单二进制静态分析子命令均支持附加 `--raw-arm64 [--base-va <hex>]` 直接分析无 ELF 头的内存转储或 `.bin` ARM64 指令流。
 
-### APK/DEX 审计、静态脱壳、反虚拟化重建、字节码反编译、检测扫描与补丁（无需动态库）
+### 桌面 GUI 工作台
+
+| 命令 | 说明 |
+|---|---|
+| `tersafe-re gui [--host <ip>] [--port <port>] [--no-open]` | 启动零依赖本地桌面逆向工作台（默认绑定 `127.0.0.1` + CSRF 令牌防护，自动拉起独立 `--app` 桌面窗口；Windows 下直接双击 `tersafe-re.exe` 亦可自动进入 GUI 模式） |
+
+### APK/DEX 审计、静态脱壳、反虚拟化重建、ObjVM/云规则深度穿透、字节码反编译、检测扫描与补丁（无需动态库）
 
 | 命令 | 说明 |
 |---|---|
 | `tersafe-re apk-audit <apk_file\|apk_dir> [--out <md>] [--out-json <json>]` | **纯静态**流式直读 `.apk` 归档或解包目录，解析二进制 `AndroidManifest.xml`（包名/版本/加固壳 `Application`）、`META-INF` 证书 SHA-256/DER、`lib/*` 架构分布与全包 `classes*.dex` `ACC_NATIVE` ↔ Native SO 双向绑定表 |
+| `tersafe-re objvm-audit <so> --out-dir <dir> [--out <report.md>] [--out-json <ledger.json>]` | **纯静态**执行 `ObjVM × __ff_<id> × cloud_feature.xml` 端到端深度穿透：重建全部子 ELF、解密内部二层 `0x88/+4` 滚动 XOR 串池与调用点、升级宿主 `__ff_<id>` 实证 C 原型、提取 12 大内建扫描器 / 跨 VM 云策略开关 / `munmap(connect)` 杀链 / `GameID` 表、翻译 `cloud_feature.xml` 伪 C 规则并生成 `*_ida9_deep_audit.py` |
+| `tersafe-re cloud-rules <so\|xml> [--out <report.md>] [--out-json <rules.json>]` | **纯静态**从宿主 `.so` 提取解密 `cpfc.zip`/`cpfc3.zip`（或直接解析明文 `cloud_feature.xml`），剥离 `key="B"` 诱饵条目，计算 `match_part` 精确最小命中数并将 `<element type=1..10>` 逐条翻译为宿主伪 C 表达式 |
 | `tersafe-re objvm-unpack <so> --out-dir <dir>` | **纯静态**提取并解密内嵌 `ObjVM` 容器与 `cloud_feature.xml`，保留 `.rodata`（`$x`/`$d`）、推导宿主 `__ff_<id>` C 函数签名（输出 IDA + Ghidra 类型脚本）并重编译为原生 ARM64 `.so` |
-| `tersafe-re tp-unpack <so\|apk_file\|apk_dir> --out-dir <dir> [--pak-obb <obb>] [--aes-key <64hex>] [--skip-large-mb <mb>] [--out <md>]` | **纯静态**流式原子脱壳 `.apk` 或目录内 TP 寄生保护 ELF（`AES-128-CBC` + XOR `.rodata`、`DIS12IMP` 导入归位、`ENC12IAI` 构造器恢复）并静态审计/解密 UE4 `.pak` v11 |
+| `tersafe-re tp-unpack <so\|apk_file\|apk_dir> --out-dir <dir> [--pak-obb <obb>] [--aes-key <64hex>] [--skip-large-mb <mb>] [--out <md>]` | **纯静态**流式原子脱壳 `.apk` 或目录内 TP 寄生保护 ELF（含内联 Base64 种子与 `*D*S*V*M*Q*B*D*` 委托种子、`.text`+`.rodata` 多段解密、`PERM32` 512KB 半字节块逆置换、`DIS12IMP` 导入归位与双 `DIS12IMP`/`ENC12IAI` 构造器恢复）并静态审计/解密 UE4 `.pak` v11 |
+| `tersafe-re il2cpp-metadata <dat\|apk_file\|apk_dir> [--il2cpp <unpacked.so>] [--tprt <libtprt.so>] [--seed <hex>] [--out-dat <restored.dat>] [--out <md>] [--out-json <json>]` | **纯静态**审计并离线解密 Unity IL2CPP `global-metadata.dat`（自动识别 TP `94437212` `Stride-64K + AES-16K + XOR`、`"FMN!"` v31 四层私有 Sigma ChaCha20 + 双 256B 异或表、以及标准 `0xFAB11BAF` 明文与单体合包 `libunity.so`） |
 | `tersafe-re qjbc-decompile <qjbc\|apk_file\|dir> --out-dir <dir> [--jobs <N>] [--emit-asm] [--out <md>] [--out-json <json>]` | **纯静态**多核并发发现并反编译 `.apk` 或目录内 QuickJS (`QJBC v12`) 字节码为 100% 栈平衡 JS 伪代码，输出 Markdown 与 JSON 安全审计报告 |
 | `tersafe-re tp-assets <apk_file\|assets_or_apk_dir> [--apk-dir <dir>] [--out <md>] [--out-json <json>]` | 离线解码 `.apk` 或目录内 `tpginf.dat`、`__tpsinfo.t.p.sin`、`__tpinfo.tsd/.tsc/.tsa/.tp` 与 `__tpcfinfo.tsa` |
 | `tersafe-re secsdk-unpack <dat\|apk_file\|dir> --out-dir <dir>` | 双层 RC4 + Zlib 脱壳 `.apk` 或目录内 `mUTiVmP` `.dat` 容器，提取内嵌 DEX 并将全部虚拟化方法反编译为伪 C 代码 |
@@ -127,7 +153,16 @@ cargo build --release --locked
 ## 常用示例
 
 ```bash
-# 直接传入未解包 .apk（或解包目录），多核并发跑通 APK 清单/证书 + TP 脱壳 + ObjVM 重建 + QJBC + DEX↔JNI 审计 + IDA/Ghidra 脚本
+# 启动零依赖本地桌面 GUI 工作台（Windows 下也可直接双击 tersafe-re.exe）
+tersafe-re gui
+
+# 对 libtersafe.so / libtprt.so 执行 ObjVM × __ff_<id> × 二层 XOR 串池 × cloud_feature.xml 全量深度穿透审计 + IDA 9.x 脚本导出
+tersafe-re objvm-audit ./libs/libtersafe.so --out-dir ./out/objvm_deep
+
+# 单独提取或解析 cloud_feature.xml，自动剥离 key="B" 诱饵并输出两代规则包 25 组云手机厂商 / 988 条规则伪 C 判定表
+tersafe-re cloud-rules ./libs/libtersafe.so --out ./out/cloud_rules.md --out-json ./out/cloud_rules.json
+
+# 直接传入未解包 .apk（或解包目录），多核并发跑通 APK 清单/证书 + TP 脱壳 + ObjVM 重建与深度审计 + QJBC + DEX↔JNI 审计 + IDA/Ghidra 脚本
 tersafe-re auto-recover ./game.apk --out-dir ./out/game_full --cache-dir ./out/patched --jobs 8
 
 # 快速静态审计 .apk 包名、加固壳 Application、签名 SHA-256 与全包 DEX native 方法绑定覆盖率
